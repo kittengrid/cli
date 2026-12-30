@@ -38,8 +38,21 @@ pub enum Command {
     Login(LoginOptions),
     /// Revoke and remove the saved CLI OAuth login. API keys are unaffected.
     Logout,
+    /// Discover Kittengrid execution nodes.
+    #[command(subcommand)]
+    Kitten(KittenCommand),
     /// Show the authenticated user and organization.
     Whoami {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum KittenCommand {
+    /// List visible kittens and their heartbeat status, including offline nodes.
+    List {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,

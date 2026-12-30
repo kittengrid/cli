@@ -3,7 +3,7 @@ mod config;
 
 use anyhow::Result;
 use clap::Parser;
-use config::{Cli, Command};
+use config::{Cli, Command, KittenCommand};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -19,6 +19,14 @@ async fn main() -> Result<()> {
                 println!("No saved CLI OAuth login. API keys are unaffected.");
             }
         }
+        Command::Kitten(KittenCommand::List { json }) => {
+            let kittens = api::Client::new(auth)?.kittens().await?;
+            if json {
+                println!("{}", serde_json::to_string(&kittens)?);
+            } else {
+                print_kittens(&kittens);
+            }
+        }
         Command::Whoami { json } => {
             let identity = api::Client::new(auth)?.me().await?;
             if json {
@@ -29,6 +37,25 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_kittens(kittens: &[api::Kitten]) {
+    if kittens.is_empty() {
+        println!("No kittens found.");
+        return;
+    }
+    let width = kittens
+        .iter()
+        .map(|kitten| kitten.name.len())
+        .fold(4, usize::max);
+    println!("{:<12}  {:<width$}  {:<12}  STATUS", "ID", "NAME", "SCOPE");
+    for kitten in kittens {
+        let status = if kitten.online { "online" } else { "offline" };
+        println!(
+            "{:<12}  {:<width$}  {:<12}  {status}",
+            kitten.kitten_id, kitten.name, kitten.scope
+        );
+    }
 }
 
 fn print_identity(identity: api::Identity) {
