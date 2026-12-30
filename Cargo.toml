@@ -1,0 +1,18 @@
+[package]
+name = "kittengrid-cli"
+version = "0.0.0-dev"
+edition = "2024"
+license = "MIT"
+description = "The Kittengrid command-line interface"
+repository = "https://github.com/kittengrid/cli"
+
+[[bin]]
+name = "kittengrid"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+
+[profile.release-with-debug]
+inherits = "release"
+debug-assertions = true

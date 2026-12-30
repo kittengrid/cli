@@ -1,0 +1,178 @@
+name: Build and Release Kittengrid CLI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Determine build version
+        id: version
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main) version="canary ($GITHUB_SHA)" ;;
+            refs/tags/v*) version="$GITHUB_REF_NAME" ;;
+            *) version="dev ($GITHUB_SHA)" ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+        env:
+          KITTENGRID_CLI_VERSION: ${{ steps.version.outputs.version }}
+
+  build:
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install native musl development tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build, package and verify CLI
+        run: ./script/package "${{ matrix.target }}"
+        env:
+          KITTENGRID_CLI_VERSION: ${{ needs.check.outputs.version }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kittengrid-${{ matrix.target }}
+          path: dist/kittengrid-*.tar.gz
+          if-no-files-found: error
+
+  docker:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kittengrid-*-linux-musl
+          merge-multiple: true
+          path: dist
+      - name: Build and test the image using the released binary
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir image
+          tar -xzf "dist/kittengrid-linux-$ARCH.tar.gz" -C image
+          docker build --platform "linux/$ARCH" -f docker/Dockerfile -t "$IMAGE:$GITHUB_REF_NAME-$ARCH" image
+          test "$(docker run --rm "$IMAGE:$GITHUB_REF_NAME-$ARCH" --version)" = "kittengrid $GITHUB_REF_NAME"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker push "$IMAGE:$GITHUB_REF_NAME-${{ matrix.arch }}"
+
+  manifest:
+    needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-architecture image
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" \
+            "$IMAGE:$GITHUB_REF_NAME-amd64" "$IMAGE:$GITHUB_REF_NAME-arm64"
+
+  release:
+    needs: [check, build, manifest]
+    # The image jobs are deliberately skipped on main. Never publish from a PR.
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.build.result == 'success' &&
+      (github.ref == 'refs/heads/main' || needs.manifest.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kittengrid-*
+          merge-multiple: true
+          path: dist
+      - name: Update the rolling canary tag
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A rerun of an old workflow must not roll the canary back.
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          # Only canary moves. Create it on the first run; otherwise require
+          # the update to succeed before replacing the downloadable binaries.
+          gh api --method PATCH "$repo/git/refs/tags/canary" -f sha="$GITHUB_SHA" -F force=true --silent ||
+            gh api --method POST "$repo/git/refs" -f ref=refs/tags/canary -f sha="$GITHUB_SHA" --silent
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'canary' }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.check.outputs.version }}
+          prerelease: ${{ github.ref == 'refs/heads/main' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/kittengrid-linux-amd64.tar.gz
+            dist/kittengrid-linux-arm64.tar.gz
+            dist/kittengrid-macos-arm64.tar.gz
+          body: |
+            ## Kittengrid CLI ${{ needs.check.outputs.version }}
+
+            ${{ github.ref == 'refs/heads/main' && 'Rolling prerelease of `main`, not a stable release.' || 'Stable release.' }}
+
+            Download the archive for Linux (AMD64 or ARM64) or macOS (Apple Silicon),
+            extract it with `tar -xzf <archive>` and place `kittengrid` on your PATH.
+            Check the installed version with `kittengrid --version`.
