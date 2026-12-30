@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Build and smoke-test the release archive on a native runner.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+target=${1:?Usage: script/package <rust-target>}
+case "$target" in
+    x86_64-unknown-linux-musl) platform=linux-amd64 ;;
+    aarch64-unknown-linux-musl) platform=linux-arm64 ;;
+    aarch64-apple-darwin) platform=macos-arm64 ;;
+    *) echo "Unsupported release target: $target" >&2; exit 1 ;;
+esac
+: "${KITTENGRID_CLI_VERSION:?Set KITTENGRID_CLI_VERSION to the release version}"
+
+cargo build --locked --profile release-with-debug --bin kittengrid --target "$target"
+mkdir -p dist
+archive="dist/kittengrid-$platform.tar.gz"
+COPYFILE_DISABLE=1 tar -czf "$archive" -C "${CARGO_TARGET_DIR:-target}/$target/release-with-debug" kittengrid
+
+# Check the packaged executable, not a local binary in PATH.
+unpacked=$(mktemp -d)
+trap 'rm -rf -- "$unpacked"' EXIT
+tar -xzf "$archive" -C "$unpacked"
+if [[ $platform == linux-* ]] && readelf -l "$unpacked/kittengrid" | grep -q INTERP; then
+    echo 'Linux releases must not require a host dynamic loader' >&2
+    exit 1
+fi
+version=$("$unpacked/kittengrid" --version)
+echo "$archive: $version"
+[[ "$version" == "kittengrid $KITTENGRID_CLI_VERSION" ]]
