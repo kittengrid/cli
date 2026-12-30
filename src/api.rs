@@ -1,3 +1,5 @@
+pub mod sandboxes;
+
 use anyhow::{Result, bail, ensure};
 use kittengrid_core::AuthConfig;
 use reqwest::{Method, RequestBuilder, StatusCode};
@@ -79,15 +81,25 @@ impl Kitten {
     // These values go directly into a terminal table. Reject malformed rows
     // rather than displaying control sequences or changing an identifier.
     fn valid(&self) -> bool {
-        let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        self.kitten_id.len() == 12
-            && self.kitten_id.bytes().all(alphanumeric)
-            && (1..=63).contains(&self.name.len())
-            && !self.name.starts_with('-')
-            && !self.name.ends_with('-')
-            && self.name.bytes().all(|b| alphanumeric(b) || b == b'-')
+        public_id(&self.kitten_id)
+            && slug(&self.name)
             && matches!(self.scope.as_str(), "personal" | "organization")
     }
+}
+
+fn alphanumeric(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+fn public_id(value: &str) -> bool {
+    value.len() == 12 && value.bytes().all(alphanumeric)
+}
+
+pub(crate) fn slug(value: &str) -> bool {
+    (1..=63).contains(&value.len())
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && value.bytes().all(|b| alphanumeric(b) || b == b'-')
 }
 
 #[derive(Serialize, Deserialize)]

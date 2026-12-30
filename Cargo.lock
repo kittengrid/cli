@@ -953,7 +953,7 @@ dependencies = [
 [[package]]
 name = "kittengrid-core"
 version = "0.1.0"
-source = "git+https://github.com/kittengrid/agent.git?rev=1542cb9a942491b915b210f37592c3e16fef02a0#1542cb9a942491b915b210f37592c3e16fef02a0"
+source = "git+https://github.com/kittengrid/agent.git?rev=226fe3d876bd0145e4a73fc8cd82dd3a83b3e5cd#226fe3d876bd0145e4a73fc8cd82dd3a83b3e5cd"
 dependencies = [
  "axum",
  "base64 0.22.1",

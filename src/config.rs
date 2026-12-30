@@ -41,6 +41,8 @@ pub enum Command {
     /// Discover Kittengrid execution nodes.
     #[command(subcommand)]
     Kitten(KittenCommand),
+    /// Manage your project's ephemeral development machines (OAuth only).
+    Sandbox(crate::sandbox::Options),
     /// Show the authenticated user and organization.
     Whoami {
         /// Print machine-readable JSON.

@@ -14,12 +14,12 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
-kittengrid-core = { git = "https://github.com/kittengrid/agent.git", rev = "1542cb9a942491b915b210f37592c3e16fef02a0" }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+kittengrid-core = { git = "https://github.com/kittengrid/agent.git", rev = "226fe3d876bd0145e4a73fc8cd82dd3a83b3e5cd" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 [dev-dependencies]
 axum = "0.8"

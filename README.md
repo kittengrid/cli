@@ -47,6 +47,24 @@ With OAuth, you see your personal kittens and your organization's shared kittens
 
 `--json` prints the `GET /api/v1/kittens` array with `kitten_id` (public ID), `name`, `scope` and a boolean `online`. No visible nodes is a successful result: `No kittens found.` in the terminal or `[]` in JSON.
 
+## Manage sandboxes
+
+Use `kittengrid login` and unset any organization API key. A sandbox belongs to you and one existing project, even on a shared kitten. Associating it with a project does **not** clone the repository.
+
+```sh
+kittengrid kitten list
+kittengrid sandbox create my-sandbox --kitten builder --cpu 2 --memory 2048
+kittengrid sandbox list
+kittengrid sandbox describe my-sandbox --json
+kittengrid sandbox destroy my-sandbox
+```
+
+- Run inside a GitHub or GitLab checkout to resolve `origin` automatically. `--remote upstream` selects a different remote. Git runs locally without fetching. `--repository git@gitlab.com:team/app.git` works outside a checkout, or pass `--project-id <public-id>` to bypass Git entirely. The corresponding environment variables are `KITTENGRID_GIT_REMOTE`, `KITTENGRID_REPOSITORY` and `KITTENGRID_PROJECT_ID`. Do not combine a repository override with a project ID.
+- `create` requires `--kitten` (exact name or public ID). There is no automatic placement or fallback. Defaults are 2 logical CPUs and 2048 MiB of memory. Use 1–255 CPUs and at least 512 MiB. Names use 1–63 lowercase letters, digits or internal hyphens and must be unique across the project.
+- `create` waits for Docker and Compose readiness. `destroy` permanently deletes the machine and its data, including Docker volumes. It also works during provisioning. Both commands wait up to five minutes by default. Use `--no-wait` to return after the server accepts the operation. Interrupting the CLI or reaching the timeout does **not** cancel the operation.
+- `list` and `describe` show the last reconciled state, not a live connectivity check. After a timeout, check the state before retrying. Destroy a `failed` machine to free its name. For `cleanup_failed`, retry `destroy`. Names are resolved once to a public ID, so waiting does not switch to a new machine with the same name.
+- All four commands accept `--json`. `list` prints an array; the others print one snapshot. A completed `destroy` reports `destroyed` locally; `destroy --no-wait` reports `stopping`. The server does not keep a history of removed machines.
+
 ## Configuration
 
 The CLI reads optional settings from `config.yaml` and stores credentials separately in `authn.json` under:
