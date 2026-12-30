@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod sandbox;
 
 use anyhow::Result;
 use clap::Parser;
@@ -27,6 +28,7 @@ async fn main() -> Result<()> {
                 print_kittens(&kittens);
             }
         }
+        Command::Sandbox(options) => options.run(api::Client::new(auth)?).await?,
         Command::Whoami { json } => {
             let identity = api::Client::new(auth)?.me().await?;
             if json {
