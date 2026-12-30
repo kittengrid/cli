@@ -167,6 +167,90 @@ async fn me(headers: HeaderMap) -> Response {
 }
 
 #[tokio::test]
+async fn kitten_list_uses_rotating_oauth_or_an_explicit_key_and_prints_only_public_fields() {
+    let app = Router::new().route("/oauth/token", post(token)).route(
+        "/api/v1/kittens",
+        get(|headers: HeaderMap| async move {
+            let shared = json!({
+                "kitten_id":"7ia79uwdfc4j", "name":"builder", "scope":"organization",
+                "online":true, "registration_id":"internal-secret"
+            });
+            let personal = json!({
+                "kitten_id":"ab12cd34ef56", "name":"laptop", "scope":"personal", "online":false
+            });
+            match headers["authorization"].to_str().unwrap() {
+                "Bearer second-secret" => Json(vec![shared, personal]),
+                "Bearer key-secret" => Json(vec![shared]),
+                _ => panic!("unexpected bearer"),
+            }
+        }),
+    );
+    let h = Harness::new(app).await;
+    h.login().await;
+    let table = run(&mut h.cli(&["kitten", "list"]), true).await;
+    assert_eq!(
+        table,
+        concat!(
+            "ID            NAME     SCOPE         STATUS\n",
+            "7ia79uwdfc4j  builder  organization  online\n",
+            "ab12cd34ef56  laptop   personal      offline\n"
+        )
+    );
+    let result = run(
+        h.cli(&["kitten", "list", "--json"])
+            .env("KITTENGRID_API_KEY", "key-secret"),
+        true,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap(),
+        json!([{
+            "kitten_id":"7ia79uwdfc4j", "name":"builder", "scope":"organization", "online":true
+        }])
+    );
+}
+
+#[tokio::test]
+async fn kitten_list_distinguishes_empty_results_from_missing_credentials() {
+    let h = Harness::new(Router::new().route("/api/v1/kittens", get(|| async { Json(json!([])) })))
+        .await;
+    let args = ["kitten", "list"];
+    assert!(
+        run(&mut h.cli(&args), false)
+            .await
+            .contains("kittengrid login")
+    );
+    h.save(json!({"api_key":"key-secret"}));
+    assert_eq!(run(&mut h.cli(&args), true).await, "No kittens found.\n");
+    assert_eq!(run(h.cli(&args).arg("--json"), true).await, "[]\n");
+}
+
+#[tokio::test]
+async fn kitten_list_rejects_bad_rows_and_errors_without_echoing_server_data() {
+    let h = Harness::new(Router::new().route("/api/v1/kittens", get(|headers: HeaderMap| async move {
+        match headers["authorization"].to_str().unwrap() {
+            "Bearer redirect-secret" => Redirect::temporary("/unexpected").into_response(),
+            "Bearer malformed-secret" => Json(json!([{
+                "kitten_id":"7ia79uwdfc4j", "name":"bad\u{1b}[2J-secret", "scope":"personal", "online":true
+            }])).into_response(),
+            _ => (StatusCode::UNAUTHORIZED, "server-secret").into_response(),
+        }
+    }))).await;
+    for (key, message) in [
+        ("invalid-secret", "401"),
+        ("redirect-secret", "307"),
+        ("malformed-secret", "Invalid kitten list"),
+    ] {
+        let error = run(
+            h.cli(&["kitten", "list"]).env("KITTENGRID_API_KEY", key),
+            false,
+        )
+        .await;
+        assert!(error.contains(message));
+    }
+}
+
+#[tokio::test]
 async fn login_whoami_refresh_and_logout_use_one_independent_cli_session() {
     let app = Router::new()
         .route("/oauth/token", post(token))

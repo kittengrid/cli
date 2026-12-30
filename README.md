@@ -30,6 +30,23 @@ kittengrid whoami --no-global-config --no-auth-file --json
 
 An explicit API key takes precedence over saved credentials, even after `login`. Unset it to use OAuth. You can also use a private `authn.json` containing `{"api_key":"<organization-api-key>"}`. Login replaces the credential in the selected file, so keep saved keys and OAuth sessions in separate files. Prefer an environment variable or a private file over `--api-key`, which can be visible in process listings.
 
+## List kittens
+
+```sh
+kittengrid kitten list
+kittengrid kitten list --json
+```
+
+```text
+ID            NAME     SCOPE         STATUS
+7ia79uwdfc4j  builder  organization  online
+ab12cd34ef56  laptop   personal      offline
+```
+
+With OAuth, you see your personal kittens and your organization's shared kittens. An API key lists only shared kittens in its organization. Both online and offline nodes are included, ordered by name. `online` means the node registered or sent a heartbeat within the last 90 seconds; it does not guarantee network reachability or free capacity.
+
+`--json` prints the `GET /api/v1/kittens` array with `kitten_id` (public ID), `name`, `scope` and a boolean `online`. No visible nodes is a successful result: `No kittens found.` in the terminal or `[]` in JSON.
+
 ## Configuration
 
 The CLI reads optional settings from `config.yaml` and stores credentials separately in `authn.json` under:

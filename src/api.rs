@@ -1,7 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use kittengrid_core::AuthConfig;
 use reqwest::{Method, RequestBuilder, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
 pub struct Client<'a> {
@@ -30,8 +30,8 @@ impl<'a> Client<'a> {
         Ok(self.http.request(method, url).bearer_auth(bearer))
     }
 
-    pub async fn me(&self) -> Result<Identity> {
-        let response = self.request(Method::GET, "me").await?.send().await?;
+    async fn get<T: DeserializeOwned>(&self, path: &str, description: &str) -> Result<T> {
+        let response = self.request(Method::GET, path).await?.send().await?;
         match response.status() {
             StatusCode::OK => {}
             StatusCode::UNAUTHORIZED => {
@@ -40,17 +40,53 @@ impl<'a> Client<'a> {
             StatusCode::FORBIDDEN => {
                 bail!("Access denied (403). Check your account and organization membership.")
             }
-            status => bail!("Identity request failed (HTTP {status})"),
+            status => bail!("GET /api/v1/{path} failed (HTTP {status})"),
         }
-        let identity: Identity = response
+        response
             .json()
             .await
-            .map_err(|_| anyhow::anyhow!("Invalid identity response"))?;
+            .map_err(|_| anyhow::anyhow!("Invalid {description} response"))
+    }
+
+    pub async fn me(&self) -> Result<Identity> {
+        let identity: Identity = self.get("me", "identity").await?;
         ensure!(
             matches!(identity.authentication, Authentication::Oauth) == identity.user.is_some(),
             "Invalid identity response"
         );
         Ok(identity)
+    }
+
+    pub async fn kittens(&self) -> Result<Vec<Kitten>> {
+        let kittens: Vec<Kitten> = self.get("kittens", "kitten list").await?;
+        ensure!(
+            kittens.iter().all(Kitten::valid),
+            "Invalid kitten list response"
+        );
+        Ok(kittens)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Kitten {
+    pub kitten_id: String,
+    pub name: String,
+    pub scope: String,
+    pub online: bool,
+}
+
+impl Kitten {
+    // These values go directly into a terminal table. Reject malformed rows
+    // rather than displaying control sequences or changing an identifier.
+    fn valid(&self) -> bool {
+        let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        self.kitten_id.len() == 12
+            && self.kitten_id.bytes().all(alphanumeric)
+            && (1..=63).contains(&self.name.len())
+            && !self.name.starts_with('-')
+            && !self.name.ends_with('-')
+            && self.name.bytes().all(|b| alphanumeric(b) || b == b'-')
+            && matches!(self.scope.as_str(), "personal" | "organization")
     }
 }
 
