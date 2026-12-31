@@ -66,7 +66,7 @@ enum Command {
     List,
     /// Show a sandbox's latest recorded state.
     Describe { name: String },
-    /// Test the SSH relay handshake (shell not yet available).
+    /// Read the SSH server identification (authentication and shell not yet available).
     Ssh { name: String },
     /// Permanently destroy a sandbox and all its data.
     Destroy {
@@ -143,7 +143,7 @@ impl Options {
             Command::Ssh { name } => {
                 ensure!(!self.json, "SSH does not support --json");
                 let sandbox = api.named(&name).await?;
-                return ssh::run(&client, &sandbox.id).await;
+                return ssh::run(&client, &sandbox.id).await.map_err(Into::into);
             }
             Command::Describe { name } => {
                 let row = api.named(&name).await?;
