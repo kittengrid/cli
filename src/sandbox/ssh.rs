@@ -1,12 +1,13 @@
 mod exec;
 mod handshake;
+mod terminal;
 mod websocket;
 
 #[cfg(test)]
 mod tests;
 
 use crate::api::{Client, sandboxes::Connection};
-use log::{Level, log};
+use log::debug;
 use reqwest::Url;
 use ssh_key::{Algorithm, PrivateKey, PublicKey, getrandom::SysRng, rand_core::UnwrapErr};
 use std::{process::ExitCode, time::Duration};
@@ -43,8 +44,13 @@ pub(super) enum Error {
     Handshake,
     #[error(transparent)]
     Ssh(#[from] handshake::Error),
-    #[error("Interactive SSH shell is not yet implemented.")]
-    NotImplemented,
+    #[error(transparent)]
+    Terminal(#[from] terminal::Error),
+}
+
+enum Action<'a> {
+    Shell(terminal::Terminal),
+    Exec(exec::Command<'a>),
 }
 
 pub(super) async fn run(
@@ -57,6 +63,17 @@ pub(super) async fn run(
     if log::max_level() == log::LevelFilter::Trace {
         log::set_max_level(log::LevelFilter::Debug);
     }
+    let mut stdout = tokio::io::stdout();
+    let mut stderr = tokio::io::stderr();
+    let action = match argv {
+        None => Action::Shell(terminal::Terminal::open()?),
+        Some(argv) => Action::Exec(exec::Command {
+            argv,
+            stdin: Box::new(std::io::stdin()),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        }),
+    };
     let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
     let public_key = key.public_key().to_openssh()?;
     let connection = client.connection(sandbox_id, &public_key).await?;
@@ -85,24 +102,8 @@ pub(super) async fn run(
         tungstenite::Error::Http(response) => Error::Rejected(response.status().as_u16()),
         _ => Error::Handshake,
     })?;
-    let level = if argv.is_some() {
-        Level::Debug
-    } else {
-        Level::Info
-    };
-    log!(level, "WebSocket connection established.");
-    let mut stdout = tokio::io::stdout();
-    let mut stderr = tokio::io::stderr();
-    let command = argv.map(|argv| exec::Command {
-        argv,
-        stdin: Box::new(std::io::stdin()),
-        stdout: &mut stdout,
-        stderr: &mut stderr,
-    });
-    let status = handshake::run(socket, host_key, key, command).await?;
-    if argv.is_none() {
-        return Err(Error::NotImplemented);
-    }
+    debug!("WebSocket connection established.");
+    let status = handshake::run(socket, host_key, key, action).await?;
     Ok(ExitCode::from(status))
 }
 

@@ -84,12 +84,26 @@ async fn ssh_requests_a_grant_for_the_resolved_id_without_exposing_credentials()
         "Invalid SSH connection response",
     ] {
         let output = run(
-            &mut h.cli(&["sandbox", "ssh", "dev", "--project-id", PROJECT]),
+            &mut h.cli(&[
+                "sandbox",
+                "exec",
+                "dev",
+                "--project-id",
+                PROJECT,
+                "--",
+                "uname",
+            ]),
             false,
         )
         .await;
         assert!(output.contains(message), "{output}");
     }
+    let output = run(
+        &mut h.cli(&["sandbox", "ssh", "dev", "--project-id", PROJECT]),
+        false,
+    )
+    .await;
+    assert!(output.contains("Interactive SSH requires a terminal"));
     assert_eq!(keys.lock().unwrap().len(), 4);
 }
 

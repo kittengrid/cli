@@ -1,4 +1,4 @@
-use super::{exec, handshake, websocket};
+use super::{Action, exec, handshake, terminal, websocket};
 use futures_util::{SinkExt, StreamExt};
 use russh::server::{self, Auth, PublicKeyOffer, VerifiedPublicKey};
 use ssh_key::{Algorithm, PrivateKey, getrandom::SysRng, rand_core::UnwrapErr};
@@ -34,6 +34,7 @@ struct Server {
     verified: Arc<AtomicBool>,
     channel: Option<russh::Channel<server::Msg>>,
     early_exit: bool,
+    pty: bool,
 }
 
 impl server::Handler for Server {
@@ -83,6 +84,50 @@ impl server::Handler for Server {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn pty_request(
+        &mut self,
+        id: russh::ChannelId,
+        term: &str,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        assert!(!term.is_empty());
+        assert_eq!((cols, rows), (92, 31));
+        self.pty = true;
+        session.channel_success(id)
+    }
+
+    async fn shell_request(
+        &mut self,
+        id: russh::ChannelId,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        assert!(self.pty);
+        session.channel_success(id)?;
+        session.data(id, b"$ ".to_vec())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        id: russh::ChannelId,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        assert!(self.pty);
+        if (cols, rows) == (120, 45) {
+            session.data(id, b"resized".to_vec())?;
+        }
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         id: russh::ChannelId,
@@ -125,6 +170,15 @@ impl server::Handler for Server {
         data: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.pty {
+            match data {
+                b"\x03" => return session.data(id, b"^C".to_vec()),
+                b"\x04" => session.exit_status_request(id, 17)?,
+                b"!" => (), // abrupt channel close without an exit status
+                _ => panic!("unexpected terminal input"),
+            }
+            return session.close(id);
+        }
         session.data(id, data.to_vec())?;
         if self.early_exit {
             self.channel_eof(id, session).await?;
@@ -154,7 +208,7 @@ fn key() -> PrivateKey {
 async fn probe(
     correct_pin: bool,
     authorized: bool,
-    command: Option<exec::Command<'_>>,
+    action: Action<'_>,
 ) -> Result<u8, handshake::Error> {
     let host = key();
     let mut pin = if correct_pin {
@@ -181,6 +235,7 @@ async fn probe(
         verified: verified.clone(),
         channel: None,
         early_exit: false,
+        pty: false,
     };
     let (client, mut relay) = sockets().await;
     let (stream, peer) = io::duplex(4096);
@@ -192,10 +247,13 @@ async fn probe(
     };
     let (result, transport, server_result) = timeout(Duration::from_secs(5), async {
         tokio::join!(
-            handshake::run(client, pin, identity, command),
+            handshake::run(client, pin, identity, action),
             async {
                 let result = websocket::forward(&mut relay, peer).await;
                 let _ = relay.close(None).await;
+                if correct_pin {
+                    assert!(matches!(relay.next().await, Some(Ok(Message::Close(_)))));
+                }
                 result
             },
             server
@@ -212,15 +270,16 @@ async fn probe(
     result
 }
 
-#[tokio::test]
-async fn authenticates_as_root_with_the_authorized_ephemeral_key() {
-    probe(true, true, None).await.unwrap();
+mod shell;
+
+fn unused_shell() -> Action<'static> {
+    shell::fixture().0
 }
 
 #[tokio::test]
 async fn rejects_an_unregistered_ephemeral_key() {
     assert!(matches!(
-        probe(true, false, None).await,
+        probe(true, false, unused_shell()).await,
         Err(handshake::Error::Rejected)
     ));
 }
@@ -228,7 +287,7 @@ async fn rejects_an_unregistered_ephemeral_key() {
 #[tokio::test]
 async fn rejects_another_ed25519_host_before_authentication() {
     assert!(matches!(
-        probe(false, true, None).await,
+        probe(false, true, unused_shell()).await,
         Err(handshake::Error::HostKeyMismatch)
     ));
 }
@@ -253,7 +312,10 @@ async fn executes_literal_arguments_and_drains_both_streams_until_close() {
             stdout: &mut stdout,
             stderr: &mut stderr,
         };
-        assert_eq!(probe(true, true, Some(command)).await.unwrap(), expected);
+        assert_eq!(
+            probe(true, true, Action::Exec(command)).await.unwrap(),
+            expected
+        );
         assert_eq!(stdout, out);
         assert_eq!(stderr, err);
     }
@@ -273,7 +335,7 @@ async fn streams_binary_input_and_drains_output_after_eof() {
             stdout: &mut stdout,
             stderr: &mut stderr,
         };
-        assert_eq!(probe(true, true, Some(command)).await.unwrap(), 23);
+        assert_eq!(probe(true, true, Action::Exec(command)).await.unwrap(), 23);
         assert_eq!(stdout.len(), input.len());
         assert_eq!(stdout, input);
         assert_eq!(stderr, b"done");
@@ -293,7 +355,7 @@ async fn remote_exit_does_not_wait_for_local_stdin_to_close() {
         stdout: &mut stdout,
         stderr: &mut io::sink(),
     };
-    assert_eq!(probe(true, true, Some(command)).await.unwrap(), 23);
+    assert_eq!(probe(true, true, Action::Exec(command)).await.unwrap(), 23);
     assert_eq!(stdout, b"x");
     drop(writer);
 }
@@ -308,7 +370,7 @@ async fn rejected_or_incomplete_execution_is_not_success() {
             stdout: &mut io::sink(),
             stderr: &mut io::sink(),
         };
-        let result = probe(true, true, Some(command)).await;
+        let result = probe(true, true, Action::Exec(command)).await;
         assert!(matches!(
             result,
             Err(handshake::Error::Command(
@@ -321,7 +383,7 @@ async fn rejected_or_incomplete_execution_is_not_success() {
 #[tokio::test(start_paused = true)]
 async fn stalled_key_exchange_times_out_and_closes_the_socket() {
     let (client, mut relay) = sockets().await;
-    let result = handshake::run(client, key().public_key().clone(), key(), None).await;
+    let result = handshake::run(client, key().public_key().clone(), key(), unused_shell()).await;
     assert!(matches!(result, Err(handshake::Error::Timeout)));
     assert!(matches!(relay.next().await, Some(Ok(Message::Binary(_)))));
     assert!(matches!(relay.next().await, Some(Ok(Message::Close(_)))));
@@ -331,7 +393,7 @@ async fn stalled_key_exchange_times_out_and_closes_the_socket() {
 async fn rejects_text_without_displaying_peer_data() {
     let (client, mut relay) = sockets().await;
     relay.send(Message::text("untrusted")).await.unwrap();
-    let result = handshake::run(client, key().public_key().clone(), key(), None).await;
+    let result = handshake::run(client, key().public_key().clone(), key(), unused_shell()).await;
     assert!(matches!(
         result,
         Err(handshake::Error::Transport(websocket::Error::NonBinary))

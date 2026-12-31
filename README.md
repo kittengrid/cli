@@ -56,6 +56,7 @@ kittengrid kitten list
 kittengrid sandbox create my-sandbox --kitten builder --cpu 2 --memory 2048
 kittengrid sandbox list
 kittengrid sandbox describe my-sandbox --json
+kittengrid sandbox ssh my-sandbox
 kittengrid sandbox exec my-sandbox -- uname -a
 kittengrid sandbox exec my-sandbox -- docker compose version
 printf 'hello\n' | kittengrid sandbox exec my-sandbox -- cat
@@ -67,7 +68,8 @@ kittengrid sandbox destroy my-sandbox
 - `create` waits for Docker and Compose readiness. `destroy` permanently deletes the machine and its data, including Docker volumes. It also works during provisioning. Both commands wait up to five minutes by default. Use `--no-wait` to return after the server accepts the operation. Interrupting the CLI or reaching the timeout does **not** cancel the operation.
 - `list` and `describe` show the last reconciled state, not a live connectivity check. After a timeout, check the state before retrying. Destroy a `failed` machine to free its name. For `cleanup_failed`, retry `destroy`. Names are resolved once to a public ID, so waiting does not switch to a new machine with the same name.
 - `sandbox exec my-sandbox -- <program> [args...]` runs once as `root` over SSH without a PTY. It streams stdin to the command and continues reading output after local EOF. Use `</dev/null` for a command that should receive no input. Arguments are literal; use `-- sh -c '...'` for shell expressions. Stdout and stderr are separate. The CLI returns the remote exit code (255 for values above 255). If the connection drops before exit status arrives, check the sandbox before retrying: the command may have run.
-- `sandbox ssh my-sandbox` currently tests the same connection setup without executing a command. It submits a fresh Ed25519 public key over the authenticated API, validates the WSS endpoint, expiry and host public key, and presents the grant in a single WSS handshake without redirects. It performs SSH key exchange over the binary WebSocket stream, accepting only the Ed25519 host key pinned by the API. A mismatch fails without a trust prompt. Only after host verification does the CLI authenticate as `root` with that same ephemeral key. It then disconnects and deliberately exits nonzero without opening a shell or executing a command. It never prints credentials or saves the private key.
+- `sandbox ssh my-sandbox` opens an interactive root shell. Run it from a terminal; use `sandbox exec` for pipes. The CLI requests a PTY with your terminal type and dimensions, forwards resizes and keyboard input (including Ctrl-C), and restores local terminal settings on exit or disconnection. Type `exit` to leave the shell without destroying the sandbox.
+- Both commands use a fresh, in-memory Ed25519 key and a single-use grant over WSS. The CLI verifies the SSH host key pinned by the API before authenticating. A mismatch fails without a trust prompt. No system OpenSSH client or public SSH port is required.
 - The four lifecycle commands accept `--json`. `list` prints an array; the others print one snapshot. A completed `destroy` reports `destroyed` locally; `destroy --no-wait` reports `stopping`. The server does not keep a history of removed machines.
 
 ## Configuration

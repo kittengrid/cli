@@ -66,7 +66,7 @@ enum Command {
     List,
     /// Show a sandbox's latest recorded state.
     Describe { name: String },
-    /// Verify the sandbox SSH host key and authenticate as root (shell not yet available).
+    /// Open an interactive SSH shell as root in the sandbox.
     Ssh { name: String },
     /// Execute a command as root with stdin, stdout and stderr (no PTY).
     Exec {
