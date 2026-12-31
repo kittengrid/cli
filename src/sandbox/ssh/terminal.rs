@@ -1,3 +1,4 @@
+use super::Timings;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client::Msg};
 use rustix::{
     fs::{Mode, OFlags, open},
@@ -101,7 +102,7 @@ impl Terminal {
         ))
     }
 
-    pub async fn run(self, mut channel: Channel<Msg>) -> Result<u8, Error> {
+    pub async fn run(self, mut channel: Channel<Msg>, mut timings: Timings) -> Result<u8, Error> {
         let resize = signal(SignalKind::window_change())?;
         let (cols, rows) = self.size()?;
         let term = env::var("TERM")
@@ -115,6 +116,7 @@ impl Terminal {
             if !matches!(channel.wait().await, Some(ChannelMsg::Success)) {
                 return Err(Error::Pty);
             }
+            timings.mark("PTY allocated");
             channel.request_shell(true).await?;
             if !matches!(channel.wait().await, Some(ChannelMsg::Success)) {
                 return Err(Error::Shell);
@@ -124,6 +126,7 @@ impl Terminal {
         .await
         .map_err(|_| Error::Timeout)??;
 
+        timings.mark("shell request accepted");
         let mut term = signal(SignalKind::terminate())?;
         let mut hup = signal(SignalKind::hangup())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
@@ -133,7 +136,7 @@ impl Terminal {
         // In raw mode keyboard Ctrl-C is a byte sent to the guest. External
         // termination signals instead unwind the guard and restore the TTY.
         tokio::select! {
-            result = self.output(reader) => result,
+            result = self.output(reader, timings) => result,
             result = self.input(writer, resize) => result,
             _ = term.recv() => Err(Error::Interrupted),
             _ = hup.recv() => Err(Error::Interrupted),
@@ -159,11 +162,17 @@ impl Terminal {
         }
     }
 
-    async fn output(&self, mut channel: ChannelReadHalf) -> Result<u8, Error> {
+    async fn output(&self, mut channel: ChannelReadHalf, timings: Timings) -> Result<u8, Error> {
+        let mut first_output = Some(timings);
         let mut status = None;
         while let Some(message) = channel.wait().await {
             match message {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    if !data.is_empty()
+                        && let Some(mut timings) = first_output.take()
+                    {
+                        timings.mark("first shell output");
+                    }
                     let mut remaining = &data[..];
                     while !remaining.is_empty() {
                         let n = self

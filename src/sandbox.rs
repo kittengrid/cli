@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 pub struct Options {
     #[command(subcommand)]
     command: Command,
-    /// Project public ID. Bypass Git discovery.
+    /// Scope commands to a project by public ID (default: projectless).
     #[arg(
         long,
         global = true,
@@ -23,7 +23,7 @@ pub struct Options {
         conflicts_with = "repository"
     )]
     project_id: Option<String>,
-    /// GitHub/GitLab URL instead of discovering a local remote.
+    /// Scope commands to the project matching a GitHub/GitLab URL.
     #[arg(
         long,
         global = true,
@@ -31,14 +31,9 @@ pub struct Options {
         hide_env_values = true
     )]
     repository: Option<String>,
-    /// Local Git remote to inspect.
-    #[arg(
-        long,
-        global = true,
-        env = "KITTENGRID_GIT_REMOTE",
-        default_value = "origin"
-    )]
-    remote: String,
+    /// Scope commands to the project matching a local Git remote, e.g. origin.
+    #[arg(long, global = true, env = "KITTENGRID_GIT_REMOTE", conflicts_with_all = ["project_id", "repository"])]
+    remote: Option<String>,
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
@@ -62,7 +57,7 @@ enum Command {
         #[arg(long)]
         no_wait: bool,
     },
-    /// List your sandboxes in this project.
+    /// List your projectless sandboxes or those in the selected project.
     List,
     /// Show a sandbox's latest recorded state.
     Describe { name: String },
@@ -85,21 +80,27 @@ enum Command {
 }
 
 impl Options {
-    async fn project(&self, client: &Client<'_>) -> Result<String> {
+    async fn project(&self, client: &Client<'_>) -> Result<Option<String>> {
         if let Some(id) = &self.project_id {
-            return Ok(id.clone());
+            return Ok(Some(id.clone()));
         }
         let repo = if let Some(url) = &self.repository {
             RepositoryIdentity::from_remote(url)
+        } else if let Some(remote) = &self.remote {
+            RepositoryIdentity::discover(&std::env::current_dir()?, remote).await
         } else {
-            RepositoryIdentity::discover(&std::env::current_dir()?, &self.remote).await
+            return Ok(None);
         }
         .map_err(anyhow::Error::msg)?;
-        client.resolve(&repo).await
+        client.resolve(&repo).await.map(Some)
     }
 
     pub async fn run(self, client: Client<'_>) -> Result<ExitCode> {
+        let mut timings = ssh::Timings::new();
         let api = client.sandboxes(self.project(&client).await?)?;
+        if matches!(self.command, Command::Ssh { .. } | Command::Exec { .. }) {
+            timings.mark("project resolved");
+        }
         let row = match self.command {
             Command::List => {
                 let rows = api.list().await?;
@@ -150,12 +151,12 @@ impl Options {
             Command::Ssh { name } => {
                 ensure!(!self.json, "SSH does not support --json");
                 let sandbox = api.named(&name).await?;
-                return Ok(ssh::run(&client, &sandbox.id, None).await?);
+                return Ok(ssh::run(&client, &sandbox.id, None, timings).await?);
             }
             Command::Exec { name, command } => {
                 ensure!(!self.json, "Exec does not support --json");
                 let sandbox = api.named(&name).await?;
-                return Ok(ssh::run(&client, &sandbox.id, Some(&command)).await?);
+                return Ok(ssh::run(&client, &sandbox.id, Some(&command), timings).await?);
             }
             Command::Describe { name } => {
                 let row = api.named(&name).await?;
@@ -181,7 +182,7 @@ impl Options {
                 row.name,
                 row.id,
                 row.status,
-                row.project_id,
+                row.project_id.as_deref().unwrap_or("none"),
                 row.kitten_name,
                 row.kitten_id,
                 row.cpu,

@@ -1,6 +1,5 @@
-use super::{Action, exec, terminal, websocket};
+use super::{Action, Timings, exec, terminal, websocket};
 use futures_util::{SinkExt, StreamExt};
-use log::debug;
 use russh::{
     Disconnect, Preferred, client,
     keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate},
@@ -66,6 +65,7 @@ async fn authenticate(
     stream: io::DuplexStream,
     pin: PublicKey,
     identity: PrivateKey,
+    timings: &mut Timings,
 ) -> Result<client::Handle<PinnedHost>, Error> {
     let config = client::Config {
         window_size: WINDOW,
@@ -81,7 +81,7 @@ async fn authenticate(
             russh::Error::UnknownKey => Error::HostKeyMismatch,
             _ => Error::Exchange,
         })?;
-    debug!("SSH server host key verified and key exchange completed.");
+    timings.mark("key exchange and host verification");
 
     // Only offer the ephemeral key registered for this grant, after host verification.
     let key = PrivateKeyWithHashAlg::new(identity.into(), None);
@@ -93,7 +93,7 @@ async fn authenticate(
         let _ = disconnect(session).await;
         return Err(Error::Rejected);
     }
-    debug!("SSH authenticated as root.");
+    timings.mark("public-key authentication");
     Ok(session)
 }
 
@@ -114,18 +114,23 @@ async fn session(
     pin: PublicKey,
     identity: PrivateKey,
     action: Action<'_>,
+    mut timings: Timings,
 ) -> Result<u8, Error> {
     // Bound establishment, not the lifetime of a running command.
-    let session = timeout(Duration::from_secs(12), authenticate(stream, pin, identity))
-        .await
-        .map_err(|_| Error::Timeout)??;
+    let session = timeout(
+        Duration::from_secs(12),
+        authenticate(stream, pin, identity, &mut timings),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
     let channel = timeout(Duration::from_secs(12), session.channel_open_session())
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|_| Error::Channel)?;
+    timings.mark("session channel opened");
     let result = match action {
-        Action::Exec(command) => command.run(channel).await.map_err(Error::from),
-        Action::Shell(terminal) => terminal.run(channel).await.map_err(Error::from),
+        Action::Exec(command) => command.run(channel, timings).await.map_err(Error::from),
+        Action::Shell(terminal) => terminal.run(channel, timings).await.map_err(Error::from),
     };
     let closed = timeout(Duration::from_secs(2), disconnect(session)).await;
     let status = result?;
@@ -138,12 +143,13 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     pin: PublicKey,
     identity: PrivateKey,
     action: Action<'_>,
+    timings: Timings,
 ) -> Result<u8, Error> {
     let (stream, peer) = io::duplex(2 * WINDOW as usize);
     // A timed-out SSH task can still own the other end of the pipe. Bound
     // the final drain so it cannot keep the WebSocket alive indefinitely.
     let (result, transport) = {
-        let ssh = session(stream, pin, identity, action);
+        let ssh = session(stream, pin, identity, action, timings);
         let bridge = websocket::forward(&mut socket, peer);
         tokio::pin!(ssh, bridge);
         tokio::select! {

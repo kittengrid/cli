@@ -24,7 +24,8 @@ pub struct Connection {
 #[derive(Serialize, Deserialize)]
 pub struct Sandbox {
     pub id: String,
-    pub project_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub project_id: Option<String>,
     pub name: String,
     pub kitten_id: String,
     pub kitten_name: String,
@@ -34,9 +35,9 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    fn validate(&self, project: &str) -> Result<()> {
+    fn validate(&self, project: Option<&str>) -> Result<()> {
         ensure!(
-            self.project_id == project
+            self.project_id.as_deref() == project
                 && public_id(&self.id)
                 && public_id(&self.kitten_id)
                 && slug(&self.name)
@@ -85,9 +86,7 @@ async fn checked<T: DeserializeOwned>(response: Response, expected: StatusCode) 
         }
         (StatusCode::FORBIDDEN, _) => "Access denied. Check your organization membership.",
         (StatusCode::NOT_FOUND, _) => "Project, kitten or sandbox not found or inaccessible.",
-        (StatusCode::CONFLICT, Some("sandbox_name_taken")) => {
-            "Sandbox name is already in use in this project."
-        }
+        (StatusCode::CONFLICT, Some("sandbox_name_taken")) => "Sandbox name is already in use.",
         (StatusCode::CONFLICT, Some("insufficient_capacity")) => {
             "Insufficient capacity on the selected kitten."
         }
@@ -134,11 +133,16 @@ impl Client<'_> {
         checked(send(request).await?, StatusCode::CREATED).await
     }
 
-    pub fn sandboxes(&self, project: String) -> Result<Sandboxes<'_>> {
-        ensure!(public_id(&project), "Invalid project public ID");
+    pub fn sandboxes(&self, project: Option<String>) -> Result<Sandboxes<'_>> {
+        let path = if let Some(id) = &project {
+            ensure!(public_id(id), "Invalid project public ID");
+            format!("projects/{id}/sandboxes")
+        } else {
+            "sandboxes".to_owned()
+        };
         Ok(Sandboxes {
             client: self,
-            path: format!("projects/{project}/sandboxes"),
+            path,
             project,
         })
     }
@@ -147,7 +151,7 @@ impl Client<'_> {
 pub struct Sandboxes<'a> {
     client: &'a Client<'a>,
     path: String,
-    project: String,
+    project: Option<String>,
 }
 
 impl Sandboxes<'_> {
@@ -155,7 +159,7 @@ impl Sandboxes<'_> {
         let builder = self.client.request(Method::GET, &self.path).await?;
         let rows: Vec<Sandbox> = checked(send(builder).await?, StatusCode::OK).await?;
         for row in &rows {
-            row.validate(&self.project)?;
+            row.validate(self.project.as_deref())?;
         }
         Ok(rows)
     }
@@ -167,7 +171,7 @@ impl Sandboxes<'_> {
             .await?
             .json(&params);
         let row: Sandbox = checked(send(builder).await?, StatusCode::ACCEPTED).await?;
-        row.validate(&self.project)?;
+        row.validate(self.project.as_deref())?;
         ensure!(
             row.name == params.name
                 && row.kitten_id == params.kitten_id
@@ -183,7 +187,7 @@ impl Sandboxes<'_> {
             .await?
             .into_iter()
             .find(|row| row.name == name)
-            .ok_or_else(|| anyhow::anyhow!("Sandbox not found in this project"))
+            .ok_or_else(|| anyhow::anyhow!("Sandbox not found in the selected scope"))
     }
 
     pub async fn destroy(&self, row: &Sandbox) -> Result<Sandbox> {
@@ -219,7 +223,7 @@ impl Sandboxes<'_> {
         expected: StatusCode,
     ) -> Result<Sandbox> {
         let snapshot: Sandbox = checked(response, expected).await?;
-        snapshot.validate(&self.project)?;
+        snapshot.validate(self.project.as_deref())?;
         ensure!(
             snapshot.id == row.id
                 && snapshot.name == row.name

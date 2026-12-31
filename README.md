@@ -49,7 +49,7 @@ With OAuth, you see your personal kittens and your organization's shared kittens
 
 ## Manage sandboxes
 
-Use `kittengrid login` and unset any organization API key. A sandbox belongs to you and one existing project, even on a shared kitten. Associating it with a project does **not** clone the repository.
+Use `kittengrid login` and unset any organization API key. Sandboxes belong to you, even on a shared Kitten. **Commands default to your projectless sandboxes**, including inside a Git checkout. Projectless snapshots have `"project_id": null`.
 
 ```sh
 kittengrid kitten list
@@ -63,8 +63,8 @@ printf 'hello\n' | kittengrid sandbox exec my-sandbox -- cat
 kittengrid sandbox destroy my-sandbox
 ```
 
-- Run inside a GitHub or GitLab checkout to resolve `origin` automatically. `--remote upstream` selects a different remote. Git runs locally without fetching. `--repository git@gitlab.com:team/app.git` works outside a checkout, or pass `--project-id <public-id>` to bypass Git entirely. The corresponding environment variables are `KITTENGRID_GIT_REMOTE`, `KITTENGRID_REPOSITORY` and `KITTENGRID_PROJECT_ID`. Do not combine a repository override with a project ID.
-- `create` requires `--kitten` (exact name or public ID). There is no automatic placement or fallback. Defaults are 2 logical CPUs and 2048 MiB of memory. Use 1–255 CPUs and at least 512 MiB. Names use 1–63 lowercase letters, digits or internal hyphens and must be unique across the project.
+- To target a project, pass `--project-id <public-id>`, `--repository git@gitlab.com:team/app.git` or `--remote origin` (local Git lookup, no fetch). The corresponding environment variables are `KITTENGRID_PROJECT_ID`, `KITTENGRID_REPOSITORY` and `KITTENGRID_GIT_REMOTE`. Use only one selector, and use the same scope for subsequent commands. For example, `kittengrid sandbox list --project-id <public-id>` lists only that project's sandboxes. Project association does **not** clone the repository.
+- `create` requires `--kitten` (exact name or public ID). There is no automatic placement or fallback. Defaults are 2 logical CPUs and 2048 MiB of memory. Use 1–255 CPUs and at least 512 MiB. Names use 1–63 lowercase letters, digits or internal hyphens and must be unique among your projectless sandboxes or across the selected project.
 - `create` waits for Docker and Compose readiness. `destroy` permanently deletes the machine and its data, including Docker volumes. It also works during provisioning. Both commands wait up to five minutes by default. Use `--no-wait` to return after the server accepts the operation. Interrupting the CLI or reaching the timeout does **not** cancel the operation.
 - `list` and `describe` show the last reconciled state, not a live connectivity check. After a timeout, check the state before retrying. Destroy a `failed` machine to free its name. For `cleanup_failed`, retry `destroy`. Names are resolved once to a public ID, so waiting does not switch to a new machine with the same name.
 - `sandbox exec my-sandbox -- <program> [args...]` runs once as `root` over SSH without a PTY. It streams stdin to the command and continues reading output after local EOF. Use `</dev/null` for a command that should receive no input. Arguments are literal; use `-- sh -c '...'` for shell expressions. Stdout and stderr are separate. The CLI returns the remote exit code (255 for values above 255). If the connection drops before exit status arrives, check the sandbox before retrying: the command may have run.

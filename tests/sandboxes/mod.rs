@@ -83,20 +83,26 @@ async fn ssh_requests_a_grant_for_the_resolved_id_without_exposing_credentials()
         "SSH grant expired",
         "Invalid SSH connection response",
     ] {
-        let output = run(
-            &mut h.cli(&[
-                "sandbox",
-                "exec",
-                "dev",
-                "--project-id",
-                PROJECT,
-                "--",
-                "uname",
-            ]),
-            false,
-        )
-        .await;
+        let mut cmd = h.cli(&[
+            "sandbox",
+            "exec",
+            "dev",
+            "--project-id",
+            PROJECT,
+            "--",
+            "uname",
+        ]);
+        let debug = message == "WSS handshake failed";
+        if debug {
+            cmd.env("KITTENGRID_LOG_LEVEL", "debug");
+        }
+        let output = run(&mut cmd, false).await;
         assert!(output.contains(message), "{output}");
+        assert_eq!(output.contains("SSH timing:"), debug);
+        if debug {
+            assert!(output.contains("connection grant obtained and validated: +"));
+            assert!(output.contains("ms total)"));
+        }
     }
     let output = run(
         &mut h.cli(&["sandbox", "ssh", "dev", "--project-id", PROJECT]),
@@ -109,13 +115,53 @@ async fn ssh_requests_a_grant_for_the_resolved_id_without_exposing_credentials()
 
 #[tokio::test]
 async fn waits_for_ready_and_removal_using_the_original_public_id() {
+    lifecycle(COLLECTION, MEMBER, &["--project-id", PROJECT], row).await;
+}
+
+fn projectless(status: &str) -> Value {
+    let mut machine = row(status);
+    machine["project_id"] = Value::Null;
+    machine
+}
+
+#[tokio::test]
+async fn defaults_to_projectless_lifecycle_without_git_discovery() {
+    lifecycle(
+        "/api/v1/sandboxes",
+        "/api/v1/sandboxes/sand12345678",
+        &[],
+        projectless,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejects_snapshots_from_the_wrong_scope() {
+    let app = app()
+        .route(
+            "/api/v1/sandboxes",
+            get(|| async { Json(vec![row("ready")]) }),
+        )
+        .route(
+            COLLECTION,
+            get(|| async { Json(vec![projectless("ready")]) }),
+        );
+    let h = Harness::new(app).await;
+    h.login().await;
+    for scope in [&[][..], &["--project-id", PROJECT][..]] {
+        let output = run(h.cli(&["sandbox", "destroy", "dev"]).args(scope), false).await;
+        assert!(output.contains("Invalid sandbox response"));
+    }
+}
+
+async fn lifecycle(collection: &str, member: &str, scope: &[&str], row: fn(&str) -> Value) {
     let deleted = Arc::new(AtomicBool::new(false));
     let flag = deleted.clone();
     let app = app()
         .route(
-            COLLECTION,
-            get(|| async { Json(vec![row("ready")]) }).post(
-                |headers: HeaderMap, Json(body): Json<Value>| async move {
+            collection,
+            get(move || async move { Json(vec![row("ready")]) }).post(
+                move |headers: HeaderMap, Json(body): Json<Value>| async move {
                     assert_eq!(headers["authorization"], "Bearer second-secret");
                     assert_eq!(
                         body,
@@ -126,7 +172,7 @@ async fn waits_for_ready_and_removal_using_the_original_public_id() {
             ),
         )
         .route(
-            MEMBER,
+            member,
             get(move || async move {
                 if deleted.load(Ordering::SeqCst) {
                     (
@@ -151,9 +197,7 @@ async fn waits_for_ready_and_removal_using_the_original_public_id() {
         (vec!["destroy", "dev"], row("destroyed")),
     ] {
         let result = run(
-            h.cli(&["sandbox"])
-                .args(command)
-                .args(["--project-id", PROJECT, "--json"]),
+            h.cli(&["sandbox"]).args(command).args(scope).arg("--json"),
             true,
         )
         .await;

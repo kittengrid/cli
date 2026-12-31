@@ -1,3 +1,4 @@
+use super::Timings;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client::Msg};
 use std::{
     io::{self, Read},
@@ -47,7 +48,7 @@ fn shell_command(argv: &[String]) -> String {
 }
 
 impl Command<'_> {
-    pub async fn run(self, mut channel: Channel<Msg>) -> Result<u8, Error> {
+    pub async fn run(self, mut channel: Channel<Msg>, mut timings: Timings) -> Result<u8, Error> {
         timeout(Duration::from_secs(12), async {
             channel
                 .exec(true, shell_command(self.argv))
@@ -61,6 +62,7 @@ impl Command<'_> {
         })
         .await
         .map_err(|_| Error::Timeout)??;
+        timings.mark("exec request accepted");
         let (reader, writer) = channel.split();
         let output = receive(reader, self.stdout, self.stderr);
         tokio::pin!(output);

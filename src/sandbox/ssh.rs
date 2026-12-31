@@ -10,7 +10,10 @@ use crate::api::{Client, sandboxes::Connection};
 use log::debug;
 use reqwest::Url;
 use ssh_key::{Algorithm, PrivateKey, PublicKey, getrandom::SysRng, rand_core::UnwrapErr};
-use std::{process::ExitCode, time::Duration};
+use std::{
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::timeout;
 use tokio_tungstenite::{
@@ -48,6 +51,32 @@ pub(super) enum Error {
     Terminal(#[from] terminal::Error),
 }
 
+pub(super) struct Timings {
+    start: Instant,
+    previous: Instant,
+}
+
+impl Timings {
+    pub(super) fn new() -> Self {
+        let start = Instant::now();
+        Self {
+            start,
+            previous: start,
+        }
+    }
+
+    // Only static labels: no endpoints, credentials, commands or terminal bytes.
+    pub(super) fn mark(&mut self, stage: &'static str) {
+        let now = Instant::now();
+        debug!(
+            "SSH timing: {stage}: +{} ms ({} ms total)",
+            now.duration_since(self.previous).as_millis(),
+            now.duration_since(self.start).as_millis()
+        );
+        self.previous = now;
+    }
+}
+
 enum Action<'a> {
     Shell(terminal::Terminal),
     Exec(exec::Command<'a>),
@@ -57,7 +86,9 @@ pub(super) async fn run(
     client: &Client<'_>,
     sandbox_id: &str,
     argv: Option<&[String]>,
+    mut timings: Timings,
 ) -> Result<ExitCode, Error> {
+    timings.mark("sandbox resolved");
     // Tungstenite traces serialized Authorization headers and raw SSH frames.
     // This command owns the process for the rest of the session.
     if log::max_level() == log::LevelFilter::Trace {
@@ -76,8 +107,10 @@ pub(super) async fn run(
     };
     let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
     let public_key = key.public_key().to_openssh()?;
+    timings.mark("local setup and ephemeral key generation");
     let connection = client.connection(sandbox_id, &public_key).await?;
     let (endpoint, host_key) = validate(&connection)?;
+    timings.mark("connection grant obtained and validated");
     let mut request = endpoint
         .as_str()
         .into_client_request()
@@ -94,7 +127,8 @@ pub(super) async fn run(
         .max_message_size(Some(64 * 1024));
     let (socket, _) = timeout(
         Duration::from_secs(18),
-        connect_async_with_config(request, Some(config), false),
+        // Disable Nagle (TCP_NODELAY) for small SSH packets and keystrokes.
+        connect_async_with_config(request, Some(config), true),
     )
     .await
     .map_err(|_| Error::HandshakeTimeout)?
@@ -102,8 +136,8 @@ pub(super) async fn run(
         tungstenite::Error::Http(response) => Error::Rejected(response.status().as_u16()),
         _ => Error::Handshake,
     })?;
-    debug!("WebSocket connection established.");
-    let status = handshake::run(socket, host_key, key, action).await?;
+    timings.mark("WSS established (including relay admission)");
+    let status = handshake::run(socket, host_key, key, action, timings).await?;
     Ok(ExitCode::from(status))
 }
 

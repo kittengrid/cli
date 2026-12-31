@@ -1,4 +1,4 @@
-use super::{Action, exec, handshake, terminal, websocket};
+use super::{Action, Timings, exec, handshake, terminal, websocket};
 use futures_util::{SinkExt, StreamExt};
 use russh::server::{self, Auth, PublicKeyOffer, VerifiedPublicKey};
 use ssh_key::{Algorithm, PrivateKey, getrandom::SysRng, rand_core::UnwrapErr};
@@ -247,7 +247,7 @@ async fn probe(
     };
     let (result, transport, server_result) = timeout(Duration::from_secs(5), async {
         tokio::join!(
-            handshake::run(client, pin, identity, action),
+            handshake::run(client, pin, identity, action, Timings::new()),
             async {
                 let result = websocket::forward(&mut relay, peer).await;
                 let _ = relay.close(None).await;
@@ -383,7 +383,14 @@ async fn rejected_or_incomplete_execution_is_not_success() {
 #[tokio::test(start_paused = true)]
 async fn stalled_key_exchange_times_out_and_closes_the_socket() {
     let (client, mut relay) = sockets().await;
-    let result = handshake::run(client, key().public_key().clone(), key(), unused_shell()).await;
+    let result = handshake::run(
+        client,
+        key().public_key().clone(),
+        key(),
+        unused_shell(),
+        Timings::new(),
+    )
+    .await;
     assert!(matches!(result, Err(handshake::Error::Timeout)));
     assert!(matches!(relay.next().await, Some(Ok(Message::Binary(_)))));
     assert!(matches!(relay.next().await, Some(Ok(Message::Close(_)))));
@@ -393,7 +400,14 @@ async fn stalled_key_exchange_times_out_and_closes_the_socket() {
 async fn rejects_text_without_displaying_peer_data() {
     let (client, mut relay) = sockets().await;
     relay.send(Message::text("untrusted")).await.unwrap();
-    let result = handshake::run(client, key().public_key().clone(), key(), unused_shell()).await;
+    let result = handshake::run(
+        client,
+        key().public_key().clone(),
+        key(),
+        unused_shell(),
+        Timings::new(),
+    )
+    .await;
     assert!(matches!(
         result,
         Err(handshake::Error::Transport(websocket::Error::NonBinary))
