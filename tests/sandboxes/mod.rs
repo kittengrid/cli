@@ -37,6 +37,63 @@ fn app() -> Router {
 }
 
 #[tokio::test]
+async fn ssh_requests_a_grant_for_the_resolved_id_without_exposing_credentials() {
+    use ssh_key::{Algorithm, PrivateKey, PublicKey, getrandom::SysRng, rand_core::UnwrapErr};
+    let host = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
+    let host_key = host.public_key().to_openssh().unwrap();
+    let keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = keys.clone();
+    let app = app()
+        .route(COLLECTION, get(|| async { Json(vec![row("ready")]) }))
+        .route(
+            "/api/v1/sandboxes/sand12345678/connections",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let keys = received.clone();
+                let host_key = host_key.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer second-secret");
+                    assert_eq!(body.as_object().unwrap().len(), 1);
+                    let key =
+                        PublicKey::from_openssh(body["public_key"].as_str().unwrap()).unwrap();
+                    assert_eq!(key.algorithm(), Algorithm::Ed25519);
+                    let mut keys = keys.lock().unwrap();
+                    assert!(!keys.contains(&key));
+                    keys.push(key);
+                    let mut response = json!({
+                        "grant": format!("{}-secret", "a".repeat(36)),
+                        "url": "wss://connect.example.test/ssh",
+                        "expires_at": "2099-01-01T00:00:00.123456Z",
+                        "ssh_host_key": host_key
+                    });
+                    match keys.len() {
+                        2 => response["url"] = json!("ws://connect.example.test/ssh"),
+                        3 => response["expires_at"] = json!("2000-01-01T00:00:00Z"),
+                        4 => response["ssh_host_key"] = json!("invalid-secret"),
+                        _ => {}
+                    }
+                    (StatusCode::CREATED, Json(response))
+                }
+            }),
+        );
+    let h = Harness::new(app).await;
+    h.login().await;
+    for message in [
+        "Connection authorized",
+        "Invalid WSS endpoint",
+        "SSH grant expired",
+        "Invalid SSH connection response",
+    ] {
+        let output = run(
+            &mut h.cli(&["sandbox", "ssh", "dev", "--project-id", PROJECT]),
+            false,
+        )
+        .await;
+        assert!(output.contains(message), "{output}");
+    }
+    assert_eq!(keys.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn waits_for_ready_and_removal_using_the_original_public_id() {
     let deleted = Arc::new(AtomicBool::new(false));
     let flag = deleted.clone();

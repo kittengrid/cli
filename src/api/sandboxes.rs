@@ -12,6 +12,15 @@ pub struct Create {
     pub memory_mib: u32,
 }
 
+// Not Debug or Serialize: a grant is a short-lived bearer credential.
+#[derive(Deserialize)]
+pub struct Connection {
+    pub grant: String,
+    pub expires_at: String,
+    pub url: String,
+    pub ssh_host_key: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Sandbox {
     pub id: String,
@@ -83,6 +92,10 @@ async fn checked<T: DeserializeOwned>(response: Response, expected: StatusCode) 
             "Insufficient capacity on the selected kitten."
         }
         (StatusCode::CONFLICT, Some("kitten_offline")) => "The selected kitten is offline.",
+        (StatusCode::CONFLICT, Some("sandbox_not_ready")) => "Sandbox is not ready for SSH.",
+        (StatusCode::SERVICE_UNAVAILABLE, Some("connection_unavailable")) => {
+            "Sandbox connection authorization is temporarily unavailable."
+        }
         (StatusCode::CONFLICT, Some("project_ambiguous")) => {
             "Multiple projects match; use --project-id."
         }
@@ -109,6 +122,16 @@ impl Client<'_> {
             ]);
         let project: Project = checked(send(builder).await?, StatusCode::OK).await?;
         Ok(project.id)
+    }
+
+    pub async fn connection(&self, sandbox_id: &str, public_key: &str) -> Result<Connection> {
+        ensure!(public_id(sandbox_id), "Invalid sandbox public ID");
+        let path = format!("sandboxes/{sandbox_id}/connections");
+        let request = self
+            .request(Method::POST, &path)
+            .await?
+            .json(&serde_json::json!({"public_key": public_key}));
+        checked(send(request).await?, StatusCode::CREATED).await
     }
 
     pub fn sandboxes(&self, project: String) -> Result<Sandboxes<'_>> {

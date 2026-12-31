@@ -1,3 +1,5 @@
+mod ssh;
+
 use crate::api::{
     Client,
     sandboxes::{Create, Sandbox, Sandboxes},
@@ -64,6 +66,8 @@ enum Command {
     List,
     /// Show a sandbox's latest recorded state.
     Describe { name: String },
+    /// Request SSH authorization (transport not yet available).
+    Ssh { name: String },
     /// Permanently destroy a sandbox and all its data.
     Destroy {
         name: String,
@@ -135,6 +139,11 @@ impl Options {
                 } else {
                     wait(&api, row, false).await?
                 }
+            }
+            Command::Ssh { name } => {
+                ensure!(!self.json, "SSH does not support --json");
+                let sandbox = api.named(&name).await?;
+                return ssh::run(&client, &sandbox.id).await;
             }
             Command::Describe { name } => {
                 let row = api.named(&name).await?;
