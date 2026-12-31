@@ -66,7 +66,7 @@ enum Command {
     List,
     /// Show a sandbox's latest recorded state.
     Describe { name: String },
-    /// Read the SSH server identification (authentication and shell not yet available).
+    /// Verify the SSH host key and key exchange (authentication and shell not yet available).
     Ssh { name: String },
     /// Permanently destroy a sandbox and all its data.
     Destroy {

@@ -1,4 +1,8 @@
-mod banner;
+mod handshake;
+mod websocket;
+
+#[cfg(test)]
+mod tests;
 
 use crate::api::{Client, sandboxes::Connection};
 use log::info;
@@ -37,7 +41,7 @@ pub(super) enum Error {
     #[error("WSS handshake failed")]
     Handshake,
     #[error(transparent)]
-    Banner(#[from] banner::Error),
+    Ssh(#[from] handshake::Error),
     #[error("SSH authentication and shell are not yet implemented.")]
     NotImplemented,
 }
@@ -51,7 +55,7 @@ pub(super) async fn run(client: &Client<'_>, sandbox_id: &str) -> Result<(), Err
     let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
     let public_key = key.public_key().to_openssh()?;
     let connection = client.connection(sandbox_id, &public_key).await?;
-    let (endpoint, _host_key) = validate(&connection)?;
+    let (endpoint, host_key) = validate(&connection)?;
     let mut request = endpoint
         .as_str()
         .into_client_request()
@@ -66,7 +70,7 @@ pub(super) async fn run(client: &Client<'_>, sandbox_id: &str) -> Result<(), Err
     let config = WebSocketConfig::default()
         .max_frame_size(Some(64 * 1024))
         .max_message_size(Some(64 * 1024));
-    let (mut socket, _) = timeout(
+    let (socket, _) = timeout(
         Duration::from_secs(18),
         connect_async_with_config(request, Some(config), false),
     )
@@ -77,10 +81,7 @@ pub(super) async fn run(client: &Client<'_>, sandbox_id: &str) -> Result<(), Err
         _ => Error::Handshake,
     })?;
     info!("WebSocket connection established.");
-    let identification = timeout(Duration::from_secs(5), banner::read(&mut socket)).await;
-    let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
-    let identification = identification.map_err(|_| banner::Error::Timeout)??;
-    info!("SSH server identification (unverified): {identification}");
+    handshake::probe(socket, host_key).await?;
     Err(Error::NotImplemented)
 }
 
