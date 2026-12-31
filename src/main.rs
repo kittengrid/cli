@@ -5,9 +5,10 @@ mod sandbox;
 use anyhow::Result;
 use clap::Parser;
 use config::{Cli, Command, KittenCommand};
+use std::process::ExitCode;
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let (config, command) = Cli::parse().load()?;
     kittengrid_core::initialize_logger(&config.log_level);
     let auth = config.credentials();
@@ -28,7 +29,7 @@ async fn main() -> Result<()> {
                 print_kittens(&kittens);
             }
         }
-        Command::Sandbox(options) => options.run(api::Client::new(auth)?).await?,
+        Command::Sandbox(options) => return options.run(api::Client::new(auth)?).await,
         Command::Whoami { json } => {
             let identity = api::Client::new(auth)?.me().await?;
             if json {
@@ -38,7 +39,7 @@ async fn main() -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_kittens(kittens: &[api::Kitten]) {

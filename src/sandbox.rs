@@ -8,7 +8,7 @@ use crate::api::{
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use kittengrid_core::repository::RepositoryIdentity;
-use std::time::Duration;
+use std::{process::ExitCode, time::Duration};
 use tokio::time::{sleep, timeout};
 
 #[derive(Args)]
@@ -68,6 +68,13 @@ enum Command {
     Describe { name: String },
     /// Verify the sandbox SSH host key and authenticate as root (shell not yet available).
     Ssh { name: String },
+    /// Execute a non-interactive command as root (stdin closed).
+    Exec {
+        name: String,
+        /// Program and literal arguments after --.
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
     /// Permanently destroy a sandbox and all its data.
     Destroy {
         name: String,
@@ -91,7 +98,7 @@ impl Options {
         client.resolve(&repo).await
     }
 
-    pub async fn run(self, client: Client<'_>) -> Result<()> {
+    pub async fn run(self, client: Client<'_>) -> Result<ExitCode> {
         let api = client.sandboxes(self.project(&client).await?)?;
         let row = match self.command {
             Command::List => {
@@ -101,7 +108,7 @@ impl Options {
                 } else {
                     print_list(&rows);
                 }
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             Command::Create {
                 name,
@@ -143,7 +150,12 @@ impl Options {
             Command::Ssh { name } => {
                 ensure!(!self.json, "SSH does not support --json");
                 let sandbox = api.named(&name).await?;
-                return ssh::run(&client, &sandbox.id).await.map_err(Into::into);
+                return Ok(ssh::run(&client, &sandbox.id, None).await?);
+            }
+            Command::Exec { name, command } => {
+                ensure!(!self.json, "Exec does not support --json");
+                let sandbox = api.named(&name).await?;
+                return Ok(ssh::run(&client, &sandbox.id, Some(&command)).await?);
             }
             Command::Describe { name } => {
                 let row = api.named(&name).await?;
@@ -176,7 +188,7 @@ impl Options {
                 row.memory_mib
             );
         }
-        Ok(())
+        Ok(ExitCode::SUCCESS)
     }
 }
 

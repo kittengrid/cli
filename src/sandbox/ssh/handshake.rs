@@ -1,6 +1,6 @@
-use super::websocket;
+use super::{exec, websocket};
 use futures_util::StreamExt;
-use log::info;
+use log::{Level, log};
 use russh::{
     Disconnect, Preferred, client,
     keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate},
@@ -25,6 +25,10 @@ pub enum Error {
     Rejected,
     #[error("SSH authentication failed")]
     Authentication,
+    #[error("Failed to open SSH session channel")]
+    Channel,
+    #[error(transparent)]
+    Command(#[from] exec::Error),
     #[error("SSH disconnect failed")]
     Disconnect,
     #[error(transparent)]
@@ -55,7 +59,8 @@ async fn authenticate(
     stream: io::DuplexStream,
     pin: PublicKey,
     identity: PrivateKey,
-) -> Result<(), Error> {
+    level: Level,
+) -> Result<client::Handle<PinnedHost>, Error> {
     let config = client::Config {
         preferred: Preferred {
             key: Cow::Borrowed(&[Algorithm::Ed25519]),
@@ -69,8 +74,8 @@ async fn authenticate(
             russh::Error::UnknownKey => Error::HostKeyMismatch,
             _ => Error::Exchange,
         })?;
-    info!("SSH server host key verified.");
-    info!("SSH key exchange completed.");
+    log!(level, "SSH server host key verified.");
+    log!(level, "SSH key exchange completed.");
 
     // Only offer the ephemeral key registered for this grant, after host verification.
     let key = PrivateKeyWithHashAlg::new(identity.into(), None);
@@ -78,14 +83,12 @@ async fn authenticate(
         .authenticate_publickey("root", key)
         .await
         .map_err(|_| Error::Authentication)?;
-    if auth.success() {
-        info!("SSH authenticated as root.");
-    }
-    let closed = disconnect(session).await;
     if !auth.success() {
+        let _ = disconnect(session).await;
         return Err(Error::Rejected);
     }
-    closed
+    log!(level, "SSH authenticated as root.");
+    Ok(session)
 }
 
 async fn disconnect(session: client::Handle<PinnedHost>) -> Result<(), Error> {
@@ -100,24 +103,61 @@ async fn disconnect(session: client::Handle<PinnedHost>) -> Result<(), Error> {
     }
 }
 
-pub(super) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
+async fn session(
+    stream: io::DuplexStream,
+    pin: PublicKey,
+    identity: PrivateKey,
+    command: Option<exec::Command<'_>>,
+) -> Result<u8, Error> {
+    let level = if command.is_some() {
+        Level::Debug
+    } else {
+        Level::Info
+    };
+    // Bound establishment, not the lifetime of a running command.
+    let session = timeout(
+        Duration::from_secs(12),
+        authenticate(stream, pin, identity, level),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
+    let result = if let Some(command) = command {
+        let channel = timeout(Duration::from_secs(12), session.channel_open_session())
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::Channel)?;
+        command.run(channel).await.map_err(Error::from)
+    } else {
+        Ok(0)
+    };
+    let closed = timeout(Duration::from_secs(2), disconnect(session)).await;
+    let status = result?;
+    closed.map_err(|_| Error::Disconnect)??;
+    Ok(status)
+}
+
+pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     pin: PublicKey,
     identity: PrivateKey,
-) -> Result<(), Error> {
+    command: Option<exec::Command<'_>>,
+) -> Result<u8, Error> {
     let (stream, peer) = io::duplex(64 * 1024);
-    // Keep both futures scoped to this probe. Dropping the bridge on timeout
-    // closes the peer even if russh has already started its session task.
-    let result = timeout(Duration::from_secs(12), async {
-        let (ssh, transport) = tokio::join!(
-            authenticate(stream, pin, identity),
-            websocket::forward(&mut socket, peer)
-        );
-        transport?;
-        ssh
-    })
-    .await;
-    if matches!(result, Ok(Ok(()) | Err(Error::Rejected))) {
+    // A timed-out SSH task can still own the other end of the pipe. Bound
+    // the final drain so it cannot keep the WebSocket alive indefinitely.
+    let (result, transport) = {
+        let ssh = session(stream, pin, identity, command);
+        let bridge = websocket::forward(&mut socket, peer);
+        tokio::pin!(ssh, bridge);
+        tokio::select! {
+            result = &mut ssh => {
+                let drain = timeout(Duration::from_secs(1), bridge).await;
+                (result, drain.unwrap_or(Err(websocket::Error::Socket)))
+            }
+            transport = &mut bridge => (ssh.await, transport),
+        }
+    };
+    if matches!(result, Ok(_) | Err(Error::Rejected | Error::Command(_))) {
         // Let the server consume SSH_MSG_DISCONNECT before closing the relay.
         // It can still be sending encrypted extensions after key exchange.
         let _ = timeout(Duration::from_secs(1), async {
@@ -130,5 +170,11 @@ pub(super) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
     }
     let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
-    result.map_err(|_| Error::Timeout)?
+    match result {
+        Err(Error::Timeout | Error::HostKeyMismatch) => result,
+        _ => {
+            transport?;
+            result
+        }
+    }
 }

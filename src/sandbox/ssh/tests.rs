@@ -1,4 +1,4 @@
-use super::{handshake, websocket};
+use super::{exec, handshake, websocket};
 use futures_util::{SinkExt, StreamExt};
 use russh::server::{self, Auth, PublicKeyOffer, VerifiedPublicKey};
 use ssh_key::{Algorithm, PrivateKey, getrandom::SysRng, rand_core::UnwrapErr};
@@ -32,6 +32,7 @@ struct Server {
     authorized: ssh_key::PublicKey,
     attempted: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
+    channel: Option<russh::Channel<server::Msg>>,
 }
 
 impl server::Handler for Server {
@@ -68,13 +69,57 @@ impl server::Handler for Server {
         self.verified.store(true, Ordering::SeqCst);
         Ok(Auth::Accept)
     }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        assert!(self.verified.load(Ordering::SeqCst));
+        assert!(self.channel.replace(channel).is_none());
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: russh::ChannelId,
+        command: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        match command {
+            b"'uname' '-a'" => {
+                session.channel_success(id)?;
+                session.data(id, b"Linux fixture\n".to_vec())?;
+                session.exit_status_request(id, 0)?;
+            }
+            b"'fixture' 'a b' 'it'\\''s' '' '$(id)'" => {
+                session.channel_success(id)?;
+                session.data(id, vec![0, 255])?;
+                session.extended_data(id, 1, b"warning".to_vec())?;
+                session.exit_status_request(id, 23)?;
+                session.data(id, b"tail".to_vec())?;
+            }
+            b"'missing'" => session.channel_success(id)?,
+            b"'denied'" => session.channel_failure(id)?,
+            _ => panic!("unexpected command"),
+        }
+        session.eof(id)?;
+        session.close(id)?;
+        Ok(())
+    }
 }
 
 fn key() -> PrivateKey {
     PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap()
 }
 
-async fn probe(correct_pin: bool, authorized: bool) -> Result<(), handshake::Error> {
+async fn probe(
+    correct_pin: bool,
+    authorized: bool,
+    command: Option<exec::Command<'_>>,
+) -> Result<u8, handshake::Error> {
     let host = key();
     let mut pin = if correct_pin {
         host.public_key().clone()
@@ -98,6 +143,7 @@ async fn probe(correct_pin: bool, authorized: bool) -> Result<(), handshake::Err
         },
         attempted: attempted.clone(),
         verified: verified.clone(),
+        channel: None,
     };
     let (client, mut relay) = sockets().await;
     let (stream, peer) = io::duplex(4096);
@@ -109,7 +155,7 @@ async fn probe(correct_pin: bool, authorized: bool) -> Result<(), handshake::Err
     };
     let (result, transport, server_result) = timeout(Duration::from_secs(5), async {
         tokio::join!(
-            handshake::probe(client, pin, identity),
+            handshake::run(client, pin, identity, command),
             async {
                 let result = websocket::forward(&mut relay, peer).await;
                 let _ = relay.close(None).await;
@@ -131,13 +177,13 @@ async fn probe(correct_pin: bool, authorized: bool) -> Result<(), handshake::Err
 
 #[tokio::test]
 async fn authenticates_as_root_with_the_authorized_ephemeral_key() {
-    probe(true, true).await.unwrap();
+    probe(true, true, None).await.unwrap();
 }
 
 #[tokio::test]
 async fn rejects_an_unregistered_ephemeral_key() {
     assert!(matches!(
-        probe(true, false).await,
+        probe(true, false, None).await,
         Err(handshake::Error::Rejected)
     ));
 }
@@ -145,15 +191,59 @@ async fn rejects_an_unregistered_ephemeral_key() {
 #[tokio::test]
 async fn rejects_another_ed25519_host_before_authentication() {
     assert!(matches!(
-        probe(false, true).await,
+        probe(false, true, None).await,
         Err(handshake::Error::HostKeyMismatch)
     ));
+}
+
+#[tokio::test]
+async fn executes_literal_arguments_and_drains_both_streams_until_close() {
+    for (argv, expected, out, err) in [
+        (vec!["uname", "-a"], 0, &b"Linux fixture\n"[..], &b""[..]),
+        (
+            vec!["fixture", "a b", "it's", "", "$(id)"],
+            23,
+            &b"\0\xfftail"[..],
+            &b"warning"[..],
+        ),
+    ] {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let argv = argv.into_iter().map(String::from).collect::<Vec<_>>();
+        let command = exec::Command {
+            argv: &argv,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        assert_eq!(probe(true, true, Some(command)).await.unwrap(), expected);
+        assert_eq!(stdout, out);
+        assert_eq!(stderr, err);
+    }
+}
+
+#[tokio::test]
+async fn rejected_or_incomplete_execution_is_not_success() {
+    for name in ["missing", "denied"] {
+        let argv = [name.to_string()];
+        let command = exec::Command {
+            argv: &argv,
+            stdout: &mut io::sink(),
+            stderr: &mut io::sink(),
+        };
+        let result = probe(true, true, Some(command)).await;
+        assert!(matches!(
+            result,
+            Err(handshake::Error::Command(
+                exec::Error::MissingStatus | exec::Error::Rejected
+            ))
+        ));
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn stalled_key_exchange_times_out_and_closes_the_socket() {
     let (client, mut relay) = sockets().await;
-    let result = handshake::probe(client, key().public_key().clone(), key()).await;
+    let result = handshake::run(client, key().public_key().clone(), key(), None).await;
     assert!(matches!(result, Err(handshake::Error::Timeout)));
     assert!(matches!(relay.next().await, Some(Ok(Message::Binary(_)))));
     assert!(matches!(relay.next().await, Some(Ok(Message::Close(_)))));
@@ -163,7 +253,7 @@ async fn stalled_key_exchange_times_out_and_closes_the_socket() {
 async fn rejects_text_without_displaying_peer_data() {
     let (client, mut relay) = sockets().await;
     relay.send(Message::text("untrusted")).await.unwrap();
-    let result = handshake::probe(client, key().public_key().clone(), key()).await;
+    let result = handshake::run(client, key().public_key().clone(), key(), None).await;
     assert!(matches!(
         result,
         Err(handshake::Error::Transport(websocket::Error::NonBinary))

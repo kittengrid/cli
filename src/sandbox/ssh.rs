@@ -1,3 +1,4 @@
+mod exec;
 mod handshake;
 mod websocket;
 
@@ -5,10 +6,10 @@ mod websocket;
 mod tests;
 
 use crate::api::{Client, sandboxes::Connection};
-use log::info;
+use log::{Level, log};
 use reqwest::Url;
 use ssh_key::{Algorithm, PrivateKey, PublicKey, getrandom::SysRng, rand_core::UnwrapErr};
-use std::time::Duration;
+use std::{process::ExitCode, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::timeout;
 use tokio_tungstenite::{
@@ -46,7 +47,11 @@ pub(super) enum Error {
     NotImplemented,
 }
 
-pub(super) async fn run(client: &Client<'_>, sandbox_id: &str) -> Result<(), Error> {
+pub(super) async fn run(
+    client: &Client<'_>,
+    sandbox_id: &str,
+    argv: Option<&[String]>,
+) -> Result<ExitCode, Error> {
     // Tungstenite traces serialized Authorization headers and raw SSH frames.
     // This command owns the process for the rest of the session.
     if log::max_level() == log::LevelFilter::Trace {
@@ -80,9 +85,24 @@ pub(super) async fn run(client: &Client<'_>, sandbox_id: &str) -> Result<(), Err
         tungstenite::Error::Http(response) => Error::Rejected(response.status().as_u16()),
         _ => Error::Handshake,
     })?;
-    info!("WebSocket connection established.");
-    handshake::probe(socket, host_key, key).await?;
-    Err(Error::NotImplemented)
+    let level = if argv.is_some() {
+        Level::Debug
+    } else {
+        Level::Info
+    };
+    log!(level, "WebSocket connection established.");
+    let mut stdout = tokio::io::stdout();
+    let mut stderr = tokio::io::stderr();
+    let command = argv.map(|argv| exec::Command {
+        argv,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+    });
+    let status = handshake::run(socket, host_key, key, command).await?;
+    if argv.is_none() {
+        return Err(Error::NotImplemented);
+    }
+    Ok(ExitCode::from(status))
 }
 
 fn validate(connection: &Connection) -> Result<(Url, PublicKey), Error> {
