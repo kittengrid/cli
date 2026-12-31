@@ -95,6 +95,7 @@ pub(super) async fn run(
     let mut stderr = tokio::io::stderr();
     let command = argv.map(|argv| exec::Command {
         argv,
+        stdin: Box::new(std::io::stdin()),
         stdout: &mut stdout,
         stderr: &mut stderr,
     });

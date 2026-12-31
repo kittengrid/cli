@@ -25,7 +25,7 @@ serde_yaml = "0.9"
 ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "ed25519", "getrandom"] }
 thiserror = "2"
 time = { version = "0.3", features = ["parsing"] }
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "time"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]

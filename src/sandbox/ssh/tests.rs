@@ -33,6 +33,7 @@ struct Server {
     attempted: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
     channel: Option<russh::Channel<server::Msg>>,
+    early_exit: bool,
 }
 
 impl server::Handler for Server {
@@ -89,6 +90,14 @@ impl server::Handler for Server {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         match command {
+            b"'echo-input'" | b"'first-byte'" => {
+                session.channel_success(id)?;
+                // Like Microsandbox, consume input via data/channel_eof only,
+                // not the duplicate bounded Channel message queue.
+                self.channel.take();
+                self.early_exit = command == b"'first-byte'";
+                return Ok(());
+            }
             b"'uname' '-a'" => {
                 session.channel_success(id)?;
                 session.data(id, b"Linux fixture\n".to_vec())?;
@@ -107,6 +116,33 @@ impl server::Handler for Server {
         }
         session.eof(id)?;
         session.close(id)?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        id: russh::ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        session.data(id, data.to_vec())?;
+        if self.early_exit {
+            self.channel_eof(id, session).await?;
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        id: russh::ChannelId,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if self.channel.is_none() {
+            session.extended_data(id, 1, b"done".to_vec())?;
+            session.exit_status_request(id, 23)?;
+            session.eof(id)?;
+            session.close(id)?;
+        }
         Ok(())
     }
 }
@@ -144,6 +180,7 @@ async fn probe(
         attempted: attempted.clone(),
         verified: verified.clone(),
         channel: None,
+        early_exit: false,
     };
     let (client, mut relay) = sockets().await;
     let (stream, peer) = io::duplex(4096);
@@ -212,6 +249,7 @@ async fn executes_literal_arguments_and_drains_both_streams_until_close() {
         let argv = argv.into_iter().map(String::from).collect::<Vec<_>>();
         let command = exec::Command {
             argv: &argv,
+            stdin: Box::new(std::io::empty()),
             stdout: &mut stdout,
             stderr: &mut stderr,
         };
@@ -222,11 +260,51 @@ async fn executes_literal_arguments_and_drains_both_streams_until_close() {
 }
 
 #[tokio::test]
+async fn streams_binary_input_and_drains_output_after_eof() {
+    for input in [
+        Vec::new(),
+        (0..=255u8).cycle().take(3 * 1024 * 1024 + 7).collect(),
+    ] {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let command = exec::Command {
+            argv: &["echo-input".into()],
+            stdin: Box::new(std::io::Cursor::new(input.clone())),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        assert_eq!(probe(true, true, Some(command)).await.unwrap(), 23);
+        assert_eq!(stdout.len(), input.len());
+        assert_eq!(stdout, input);
+        assert_eq!(stderr, b"done");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_exit_does_not_wait_for_local_stdin_to_close() {
+    use std::{io::Write, os::unix::net::UnixStream};
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.write_all(b"x").unwrap();
+    let mut stdout = Vec::new();
+    let command = exec::Command {
+        argv: &["first-byte".into()],
+        stdin: Box::new(reader),
+        stdout: &mut stdout,
+        stderr: &mut io::sink(),
+    };
+    assert_eq!(probe(true, true, Some(command)).await.unwrap(), 23);
+    assert_eq!(stdout, b"x");
+    drop(writer);
+}
+
+#[tokio::test]
 async fn rejected_or_incomplete_execution_is_not_success() {
     for name in ["missing", "denied"] {
         let argv = [name.to_string()];
         let command = exec::Command {
             argv: &argv,
+            stdin: Box::new(std::io::empty()),
             stdout: &mut io::sink(),
             stderr: &mut io::sink(),
         };

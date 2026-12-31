@@ -68,7 +68,7 @@ enum Command {
     Describe { name: String },
     /// Verify the sandbox SSH host key and authenticate as root (shell not yet available).
     Ssh { name: String },
-    /// Execute a non-interactive command as root (stdin closed).
+    /// Execute a command as root with stdin, stdout and stderr (no PTY).
     Exec {
         name: String,
         /// Program and literal arguments after --.

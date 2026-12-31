@@ -35,6 +35,11 @@ pub enum Error {
     Transport(#[from] websocket::Error),
 }
 
+// russh flushes outgoing packets before it reads again. Keep enough room
+// in the transport for a full receive window plus SSH framing so concurrent
+// uploads and downloads cannot both stall waiting for the other side to read.
+const WINDOW: u32 = 256 * 1024;
+
 struct PinnedHost(PublicKey);
 
 impl client::Handler for PinnedHost {
@@ -62,6 +67,7 @@ async fn authenticate(
     level: Level,
 ) -> Result<client::Handle<PinnedHost>, Error> {
     let config = client::Config {
+        window_size: WINDOW,
         preferred: Preferred {
             key: Cow::Borrowed(&[Algorithm::Ed25519]),
             ..Default::default()
@@ -142,7 +148,7 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     identity: PrivateKey,
     command: Option<exec::Command<'_>>,
 ) -> Result<u8, Error> {
-    let (stream, peer) = io::duplex(64 * 1024);
+    let (stream, peer) = io::duplex(2 * WINDOW as usize);
     // A timed-out SSH task can still own the other end of the pipe. Bound
     // the final drain so it cannot keep the WebSocket alive indefinitely.
     let (result, transport) = {
