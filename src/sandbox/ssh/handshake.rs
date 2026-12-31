@@ -1,8 +1,11 @@
 use super::websocket;
 use futures_util::StreamExt;
 use log::info;
-use russh::{Disconnect, Preferred, client, keys::PublicKeyOrCertificate};
-use ssh_key::{Algorithm, PublicKey};
+use russh::{
+    Disconnect, Preferred, client,
+    keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate},
+};
+use ssh_key::{Algorithm, PrivateKey, PublicKey};
 use std::{borrow::Cow, time::Duration};
 use tokio::{
     io::{self, AsyncRead, AsyncWrite},
@@ -14,10 +17,14 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 pub enum Error {
     #[error("SSH server host key does not match the sandbox host key")]
     HostKeyMismatch,
-    #[error("SSH key exchange timed out")]
+    #[error("SSH session establishment timed out")]
     Timeout,
     #[error("SSH key exchange failed")]
     Exchange,
+    #[error("SSH public-key authentication rejected for root")]
+    Rejected,
+    #[error("SSH authentication failed")]
+    Authentication,
     #[error("SSH disconnect failed")]
     Disconnect,
     #[error(transparent)]
@@ -44,7 +51,11 @@ impl client::Handler for PinnedHost {
     }
 }
 
-async fn exchange(stream: io::DuplexStream, pin: PublicKey) -> Result<(), Error> {
+async fn authenticate(
+    stream: io::DuplexStream,
+    pin: PublicKey,
+    identity: PrivateKey,
+) -> Result<(), Error> {
     let config = client::Config {
         preferred: Preferred {
             key: Cow::Borrowed(&[Algorithm::Ed25519]),
@@ -52,7 +63,7 @@ async fn exchange(stream: io::DuplexStream, pin: PublicKey) -> Result<(), Error>
         },
         ..Default::default()
     };
-    let session = client::connect_stream(config.into(), stream, PinnedHost(pin))
+    let mut session = client::connect_stream(config.into(), stream, PinnedHost(pin))
         .await
         .map_err(|err| match err {
             russh::Error::UnknownKey => Error::HostKeyMismatch,
@@ -61,7 +72,23 @@ async fn exchange(stream: io::DuplexStream, pin: PublicKey) -> Result<(), Error>
     info!("SSH server host key verified.");
     info!("SSH key exchange completed.");
 
-    // No user authentication yet. Wait for russh to flush SSH_MSG_DISCONNECT.
+    // Only offer the ephemeral key registered for this grant, after host verification.
+    let key = PrivateKeyWithHashAlg::new(identity.into(), None);
+    let auth = session
+        .authenticate_publickey("root", key)
+        .await
+        .map_err(|_| Error::Authentication)?;
+    if auth.success() {
+        info!("SSH authenticated as root.");
+    }
+    let closed = disconnect(session).await;
+    if !auth.success() {
+        return Err(Error::Rejected);
+    }
+    closed
+}
+
+async fn disconnect(session: client::Handle<PinnedHost>) -> Result<(), Error> {
     session
         .disconnect(Disconnect::ByApplication, "", "")
         .await
@@ -76,18 +103,21 @@ async fn exchange(stream: io::DuplexStream, pin: PublicKey) -> Result<(), Error>
 pub(super) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     pin: PublicKey,
+    identity: PrivateKey,
 ) -> Result<(), Error> {
     let (stream, peer) = io::duplex(64 * 1024);
     // Keep both futures scoped to this probe. Dropping the bridge on timeout
     // closes the peer even if russh has already started its session task.
     let result = timeout(Duration::from_secs(12), async {
-        let (ssh, transport) =
-            tokio::join!(exchange(stream, pin), websocket::forward(&mut socket, peer));
+        let (ssh, transport) = tokio::join!(
+            authenticate(stream, pin, identity),
+            websocket::forward(&mut socket, peer)
+        );
         transport?;
         ssh
     })
     .await;
-    if matches!(result, Ok(Ok(()))) {
+    if matches!(result, Ok(Ok(()) | Err(Error::Rejected))) {
         // Let the server consume SSH_MSG_DISCONNECT before closing the relay.
         // It can still be sending encrypted extensions after key exchange.
         let _ = timeout(Duration::from_secs(1), async {

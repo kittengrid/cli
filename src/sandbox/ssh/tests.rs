@@ -28,32 +28,45 @@ async fn sockets() -> (Socket, Socket) {
     )
 }
 
-struct Server(Arc<AtomicBool>);
+struct Server {
+    authorized: ssh_key::PublicKey,
+    attempted: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+}
 
 impl server::Handler for Server {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
-        self.0.store(true, Ordering::SeqCst);
+        self.attempted.store(true, Ordering::SeqCst);
         Ok(Auth::reject())
     }
 
     async fn auth_publickey_offered(
         &mut self,
-        _: &str,
-        _: PublicKeyOffer<'_>,
+        user: &str,
+        offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        self.0.store(true, Ordering::SeqCst);
-        Ok(Auth::reject())
+        self.attempted.store(true, Ordering::SeqCst);
+        Ok(
+            if user == "root" && offer.public_key.key_data() == self.authorized.key_data() {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
     }
 
     async fn auth_publickey(
         &mut self,
-        _: &str,
-        _: VerifiedPublicKey<'_>,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        self.0.store(true, Ordering::SeqCst);
-        Ok(Auth::reject())
+        self.attempted.store(true, Ordering::SeqCst);
+        assert_eq!(user, "root");
+        assert_eq!(key.public_key.key_data(), self.authorized.key_data());
+        self.verified.store(true, Ordering::SeqCst);
+        Ok(Auth::Accept)
     }
 }
 
@@ -61,7 +74,7 @@ fn key() -> PrivateKey {
     PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap()
 }
 
-async fn probe(correct_pin: bool) -> Result<(), handshake::Error> {
+async fn probe(correct_pin: bool, authorized: bool) -> Result<(), handshake::Error> {
     let host = key();
     let mut pin = if correct_pin {
         host.public_key().clone()
@@ -71,10 +84,21 @@ async fn probe(correct_pin: bool) -> Result<(), handshake::Error> {
     pin.set_comment("fixture");
     let config = server::Config {
         keys: vec![host],
+        auth_rejection_time: Duration::ZERO,
         ..Default::default()
     };
     let attempted = Arc::new(AtomicBool::new(false));
-    let handler = Server(attempted.clone());
+    let verified = Arc::new(AtomicBool::new(false));
+    let identity = key();
+    let handler = Server {
+        authorized: if authorized {
+            identity.public_key().clone()
+        } else {
+            key().public_key().clone()
+        },
+        attempted: attempted.clone(),
+        verified: verified.clone(),
+    };
     let (client, mut relay) = sockets().await;
     let (stream, peer) = io::duplex(4096);
     let server = async {
@@ -85,7 +109,7 @@ async fn probe(correct_pin: bool) -> Result<(), handshake::Error> {
     };
     let (result, transport, server_result) = timeout(Duration::from_secs(5), async {
         tokio::join!(
-            handshake::probe(client, pin),
+            handshake::probe(client, pin, identity),
             async {
                 let result = websocket::forward(&mut relay, peer).await;
                 let _ = relay.close(None).await;
@@ -96,9 +120,9 @@ async fn probe(correct_pin: bool) -> Result<(), handshake::Error> {
     })
     .await
     .unwrap();
-    assert!(!attempted.load(Ordering::SeqCst));
+    assert_eq!(attempted.load(Ordering::SeqCst), correct_pin);
+    assert_eq!(verified.load(Ordering::SeqCst), correct_pin && authorized);
     if correct_pin {
-        result.as_ref().unwrap();
         transport.unwrap();
         server_result.unwrap();
     }
@@ -106,14 +130,22 @@ async fn probe(correct_pin: bool) -> Result<(), handshake::Error> {
 }
 
 #[tokio::test]
-async fn verifies_pinned_host_then_disconnects_without_authentication() {
-    probe(true).await.unwrap();
+async fn authenticates_as_root_with_the_authorized_ephemeral_key() {
+    probe(true, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_an_unregistered_ephemeral_key() {
+    assert!(matches!(
+        probe(true, false).await,
+        Err(handshake::Error::Rejected)
+    ));
 }
 
 #[tokio::test]
 async fn rejects_another_ed25519_host_before_authentication() {
     assert!(matches!(
-        probe(false).await,
+        probe(false, true).await,
         Err(handshake::Error::HostKeyMismatch)
     ));
 }
@@ -121,7 +153,7 @@ async fn rejects_another_ed25519_host_before_authentication() {
 #[tokio::test(start_paused = true)]
 async fn stalled_key_exchange_times_out_and_closes_the_socket() {
     let (client, mut relay) = sockets().await;
-    let result = handshake::probe(client, key().public_key().clone()).await;
+    let result = handshake::probe(client, key().public_key().clone(), key()).await;
     assert!(matches!(result, Err(handshake::Error::Timeout)));
     assert!(matches!(relay.next().await, Some(Ok(Message::Binary(_)))));
     assert!(matches!(relay.next().await, Some(Ok(Message::Close(_)))));
@@ -131,7 +163,7 @@ async fn stalled_key_exchange_times_out_and_closes_the_socket() {
 async fn rejects_text_without_displaying_peer_data() {
     let (client, mut relay) = sockets().await;
     relay.send(Message::text("untrusted")).await.unwrap();
-    let result = handshake::probe(client, key().public_key().clone()).await;
+    let result = handshake::probe(client, key().public_key().clone(), key()).await;
     assert!(matches!(
         result,
         Err(handshake::Error::Transport(websocket::Error::NonBinary))

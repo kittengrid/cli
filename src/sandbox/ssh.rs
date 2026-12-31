@@ -42,7 +42,7 @@ pub(super) enum Error {
     Handshake,
     #[error(transparent)]
     Ssh(#[from] handshake::Error),
-    #[error("SSH authentication and shell are not yet implemented.")]
+    #[error("Interactive SSH shell is not yet implemented.")]
     NotImplemented,
 }
 
@@ -81,7 +81,7 @@ pub(super) async fn run(client: &Client<'_>, sandbox_id: &str) -> Result<(), Err
         _ => Error::Handshake,
     })?;
     info!("WebSocket connection established.");
-    handshake::probe(socket, host_key).await?;
+    handshake::probe(socket, host_key, key).await?;
     Err(Error::NotImplemented)
 }
 
