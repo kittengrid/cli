@@ -66,7 +66,7 @@ enum Command {
     List,
     /// Show a sandbox's latest recorded state.
     Describe { name: String },
-    /// Request SSH authorization (transport not yet available).
+    /// Test the SSH relay handshake (shell not yet available).
     Ssh { name: String },
     /// Permanently destroy a sandbox and all its data.
     Destroy {

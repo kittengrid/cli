@@ -61,7 +61,7 @@ async fn ssh_requests_a_grant_for_the_resolved_id_without_exposing_credentials()
                     keys.push(key);
                     let mut response = json!({
                         "grant": format!("{}-secret", "a".repeat(36)),
-                        "url": "wss://connect.example.test/ssh",
+                        "url": "wss://127.0.0.1:1/ssh",
                         "expires_at": "2099-01-01T00:00:00.123456Z",
                         "ssh_host_key": host_key
                     });
@@ -78,7 +78,7 @@ async fn ssh_requests_a_grant_for_the_resolved_id_without_exposing_credentials()
     let h = Harness::new(app).await;
     h.login().await;
     for message in [
-        "Connection authorized",
+        "WSS handshake failed",
         "Invalid WSS endpoint",
         "SSH grant expired",
         "Invalid SSH connection response",
