@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod dev;
 mod sandbox;
 
 use anyhow::Result;
@@ -14,6 +15,7 @@ async fn main() -> Result<ExitCode> {
     let auth = config.credentials();
     match command {
         Command::Login(options) => kittengrid_core::login(&auth, &options).await?,
+        Command::Dev(options) => options.run(auth).await?,
         Command::Logout => {
             if auth.logout().await? {
                 println!("Logged out of Kittengrid CLI. API keys are unaffected.");

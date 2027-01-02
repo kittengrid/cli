@@ -16,7 +16,7 @@ const DEFAULT_API_URL: &str = "https://app.kittengrid.com";
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
-    /// Read additional settings from this explicitly selected YAML file.
+    /// Read YAML settings (for dev, selects the project service file instead).
     #[arg(short, long, global = true, env = "KITTENGRID_CONFIG_PATH")]
     config: Option<PathBuf>,
     /// Override the CLI's per-user config.yaml.
@@ -36,6 +36,8 @@ pub struct Cli {
 pub enum Command {
     /// Authorize the CLI with your Kittengrid account.
     Login(LoginOptions),
+    /// Publish local services through a development environment.
+    Dev(Box<crate::dev::Options>),
     /// Revoke and remove the saved CLI OAuth login. API keys are unaffected.
     Logout,
     /// Discover Kittengrid execution nodes.
@@ -126,18 +128,12 @@ pub struct Config {
 
 impl Config {
     pub fn credentials(&self) -> AuthConfig<'_> {
-        AuthConfig {
-            api_url: &self.api_url,
-            api_key: &self.api_key,
-            auth_file: &self.auth_file,
-            client_id: "kittengrid-cli",
-            display_name: "Kittengrid CLI",
-        }
+        AuthConfig::cli(&self.api_url, &self.api_key, &self.auth_file)
     }
 }
 
 impl Cli {
-    pub fn load(self) -> Result<(Config, Command)> {
+    pub fn load(mut self) -> Result<(Config, Command)> {
         let dir = dirs::config_dir()
             .context("No user configuration directory available")?
             .join("kittengrid-cli");
@@ -147,7 +143,9 @@ impl Cli {
             None => Settings::read(dir.join("config.yaml"), false)?,
         };
         // Never let an untrusted checkout implicitly select a server for our credentials.
-        if let Some(path) = self.config {
+        if let Command::Dev(options) = &mut self.command {
+            options.project_file = self.config;
+        } else if let Some(path) = self.config {
             settings = settings.overlay(Settings::read(path, true)?);
         }
         let settings = settings.overlay(self.settings);

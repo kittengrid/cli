@@ -13,7 +13,7 @@ kittengrid logout
 
 `login` opens the browser and waits for a one-time localhost callback. Use `login --no-browser` to open the printed URL yourself, or `login --manual` on a remote machine to paste the JSON handoff instead of starting a listener. Only paste the handoff into the CLI that requested it.
 
-The CLI uses [kittengrid-core](https://github.com/kittengrid/agent/tree/main/crates/kittengrid-core) for OAuth Authorization Code + PKCE, private credential storage, rotating refresh tokens, and revocation. Its public client ID is `kittengrid-cli`. It does not share OAuth sessions with Agent or Kitten. Operators must run `bin/rails oauth:register_cli` once on their Kittengrid server before using OAuth.
+The CLI uses [kittengrid-core](https://github.com/kittengrid/agent/tree/main/crates/kittengrid-core) for OAuth Authorization Code + PKCE, private credential storage, rotating refresh tokens, and revocation. Its public client ID is `kittengrid-cli`. It does not share OAuth sessions with Kitten. The standalone Agent accepts organization API keys only. Operators must run `bin/rails oauth:register_cli` once on their Kittengrid server before using OAuth.
 
 `whoami` checks the active bearer against `GET /api/v1/me`. It reports the user and organization for OAuth, or just the organization for an API key. `--json` writes the identity to stdout without credentials. A missing or rejected credential exits nonzero; the CLI does not start a browser automatically.
 
@@ -46,6 +46,24 @@ ab12cd34ef56  laptop   personal      offline
 With OAuth, you see your personal kittens and your organization's shared kittens. An API key lists only shared kittens in its organization. Both online and offline nodes are included, ordered by name. `online` means the node registered or sent a heartbeat within the last 90 seconds; it does not guarantee network reachability or free capacity.
 
 `--json` prints the `GET /api/v1/kittens` array with `kitten_id` (public ID), `name`, `scope` and a boolean `online`. No visible nodes is a successful result: `No kittens found.` in the terminal or `[]` in JSON.
+
+## Local development
+
+Start the services defined in your project's `kittengrid.yml` or `kittengrid.yaml`, then run:
+
+```sh
+kittengrid dev                       # Reuse this checkout and branch
+kittengrid dev --name my-feature     # Find or create a named environment
+kittengrid dev --project-id <id>     # Skip Git discovery
+kittengrid dev --start-services      # Opt into managing configured processes
+kittengrid dev --auth none           # Anyone with a service URL can access it
+```
+
+The CLI embeds the Agent runtime and userspace WireGuard tunnels; no Agent installation, VPN setup or terminal server is needed. By default only organization members can access published services. The CLI never starts or stops processes unless you pass `--start-services`, even if the project or server requests it. Ctrl-C marks the environment sleeping and leaves external processes alone. A newer registration replaces the old one.
+
+Use a trusted checkout: `dev` publishes the configured service hosts and ports. For this command `--config` selects the project YAML, not CLI settings. Project YAML cannot override the API origin, credentials, listener, public access or startup policy. Use `--global-config`, environment variables or flags for CLI settings. `dev` uses your CLI login or an organization API key. For unattended sessions log in first or pass `--manual` or `--no-browser` explicitly.
+
+The project must already exist. Selection order is `--project-id`, `--repository`, `vcs_provider` plus `project_vcs_path`, then Git discovery (`--remote`, default `origin`). Unnamed runs reuse the checkout, repository and branch (commit for detached HEAD). The mapping lives in `workspaces.json` under the CLI configuration directory; override it with `--workspaces-file` or `KITTENGRID_WORKSPACES_FILE`. A missing environment is reallocated. Explicit names are owner-scoped; the CLI does not import Agent credentials or workspace state.
 
 ## Manage sandboxes
 
@@ -88,7 +106,7 @@ Protect `authn.json` with `chmod 600` on Unix. It contains plaintext secrets. Ne
 | `--auth-file` | `KITTENGRID_AUTH_FILE` | `auth_file` |
 | `--log-level` | `KITTENGRID_LOG_LEVEL` | `log_level` |
 
-Flags override environment variables, then an explicitly selected `--config` (`KITTENGRID_CONFIG_PATH`), then per-user settings. Use `--global-config` (`KITTENGRID_GLOBAL_CONFIG`) to select another per-user file or `--no-global-config` to ignore it. The CLI does **not** automatically read YAML from the current checkout. `--no-auth-file` disables saved credentials and cannot be used for login or logout.
+Flags override environment variables, then an explicitly selected `--config` (`KITTENGRID_CONFIG_PATH`), then per-user settings. Use `--global-config` (`KITTENGRID_GLOBAL_CONFIG`) to select another per-user file or `--no-global-config` to ignore it. Only `dev` discovers project YAML from the current checkout, as described above. `--no-auth-file` disables saved credentials and cannot be used for login or logout.
 
 The default server is `https://app.kittengrid.com`. Supply a server origin without a path, query, credentials or fragment. OAuth requires HTTPS except on localhost. New OAuth credentials are bound to that origin; use `--auth-file` to keep different servers separate. API keys are not origin-bound, so only select a server you trust.
 
