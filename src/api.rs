@@ -92,7 +92,7 @@ fn alphanumeric(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }
 
-fn public_id(value: &str) -> bool {
+pub(crate) fn public_id(value: &str) -> bool {
     value.len() == 12 && value.bytes().all(alphanumeric)
 }
 

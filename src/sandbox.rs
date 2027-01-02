@@ -1,7 +1,8 @@
 mod ssh;
+mod tunnel;
 
 use crate::api::{
-    Client,
+    Client, public_id,
     sandboxes::{Create, Sandbox, Sandboxes},
     slug,
 };
@@ -39,14 +40,23 @@ pub struct Options {
     json: bool,
 }
 
+fn parse_id(value: &str) -> Result<String, &'static str> {
+    if public_id(value) {
+        Ok(value.to_owned())
+    } else {
+        Err("expected a public ID (12 lowercase letters or digits), not a name")
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Provision a Docker-ready machine and wait for readiness.
     Create {
-        name: String,
-        /// Exact name or public ID of the kitten to use.
-        #[arg(long)]
-        kitten: String,
+        /// Optional label. The server generates one if omitted.
+        name: Option<String>,
+        /// Public ID from `kittengrid kitten list`.
+        #[arg(long = "kitten", value_parser = parse_id)]
+        kitten_id: String,
         /// Logical CPUs.
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..))]
         cpu: u8,
@@ -60,19 +70,29 @@ enum Command {
     /// List your projectless sandboxes or those in the selected project.
     List,
     /// Show a sandbox's latest recorded state.
-    Describe { name: String },
+    Describe {
+        #[arg(value_parser = parse_id)]
+        sandbox_id: String,
+    },
     /// Open an interactive SSH shell as root in the sandbox.
-    Ssh { name: String },
+    Ssh {
+        #[arg(value_parser = parse_id)]
+        sandbox_id: String,
+    },
+    /// Check SSH tunnel authorization and show the host fingerprint (no listener yet).
+    Tunnel(tunnel::Options),
     /// Execute a command as root with stdin, stdout and stderr (no PTY).
     Exec {
-        name: String,
+        #[arg(value_parser = parse_id)]
+        sandbox_id: String,
         /// Program and literal arguments after --.
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
     /// Permanently destroy a sandbox and all its data.
     Destroy {
-        name: String,
+        #[arg(value_parser = parse_id)]
+        sandbox_id: String,
         /// Return after requesting deletion rather than waiting for removal.
         #[arg(long)]
         no_wait: bool,
@@ -113,31 +133,19 @@ impl Options {
             }
             Command::Create {
                 name,
-                kitten,
+                kitten_id,
                 cpu,
                 memory,
                 no_wait,
             } => {
                 ensure!(
-                    slug(&name),
+                    name.as_deref().is_none_or(slug),
                     "Use 1–63 lowercase letters, digits or internal hyphens for the sandbox name"
-                );
-                let mut matches = client
-                    .kittens()
-                    .await?
-                    .into_iter()
-                    .filter(|k| k.name == kitten || k.kitten_id == kitten);
-                let node = matches.next().ok_or_else(|| {
-                    anyhow::anyhow!("Kitten not found; check `kittengrid kitten list`")
-                })?;
-                ensure!(
-                    matches.next().is_none(),
-                    "Ambiguous kitten selector; use a unique name or public ID"
                 );
                 let row = api
                     .create(Create {
                         name,
-                        kitten_id: node.kitten_id,
+                        kitten_id,
                         cpu,
                         memory_mib: memory,
                     })
@@ -148,25 +156,30 @@ impl Options {
                     wait(&api, row, false).await?
                 }
             }
-            Command::Ssh { name } => {
+            Command::Ssh { sandbox_id } => {
                 ensure!(!self.json, "SSH does not support --json");
-                let sandbox = api.named(&name).await?;
+                let sandbox = api.by_id(&sandbox_id).await?;
                 return Ok(ssh::run(&client, &sandbox.id, None, timings).await?);
             }
-            Command::Exec { name, command } => {
+            Command::Tunnel(options) => {
+                ensure!(!self.json, "Tunnel does not support --json");
+                options.run(&client, &api).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Command::Exec {
+                sandbox_id,
+                command,
+            } => {
                 ensure!(!self.json, "Exec does not support --json");
-                let sandbox = api.named(&name).await?;
+                let sandbox = api.by_id(&sandbox_id).await?;
                 return Ok(ssh::run(&client, &sandbox.id, Some(&command), timings).await?);
             }
-            Command::Describe { name } => {
-                let row = api.named(&name).await?;
-                api.get(&row)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("Sandbox no longer exists"))?
-            }
-            Command::Destroy { name, no_wait } => {
-                let row = api.named(&name).await?;
-                let row = api.destroy(&row).await?;
+            Command::Describe { sandbox_id } => api.by_id(&sandbox_id).await?,
+            Command::Destroy {
+                sandbox_id,
+                no_wait,
+            } => {
+                let row = api.destroy(&sandbox_id).await?;
                 if no_wait {
                     row
                 } else {
@@ -199,15 +212,14 @@ fn print_list(rows: &[Sandbox]) {
         return;
     }
     let name = rows.iter().map(|r| r.name.len()).fold(4, usize::max);
-    let kitten = rows.iter().map(|r| r.kitten_name.len()).fold(6, usize::max);
     println!(
-        "{:<12}  {:<name$}  {:<kitten$}  CPU  MEMORY (MiB)  STATUS",
-        "ID", "NAME", "KITTEN"
+        "{:<12}  {:<name$}  {:<12}  CPU  MEMORY (MiB)  STATUS",
+        "ID", "NAME", "KITTEN ID"
     );
     for row in rows {
         println!(
-            "{}  {:<name$}  {:<kitten$}  {:>3}  {:>12}  {}",
-            row.id, row.name, row.kitten_name, row.cpu, row.memory_mib, row.status
+            "{}  {:<name$}  {}  {:>3}  {:>12}  {}",
+            row.id, row.name, row.kitten_id, row.cpu, row.memory_mib, row.status
         );
     }
 }
@@ -217,8 +229,8 @@ async fn wait(api: &Sandboxes<'_>, mut row: Sandbox, deleting: bool) -> Result<S
         loop {
             match row.status.as_str() {
                 "ready" if !deleting => return Ok(row),
-                "cleanup_failed" => bail!("Sandbox cleanup failed. Retry `kittengrid sandbox destroy {}`.", row.name),
-                "failed" => bail!("Sandbox failed. Run `kittengrid sandbox destroy {}` to release the name.", row.name),
+                "cleanup_failed" => bail!("Sandbox cleanup failed. Retry `kittengrid sandbox destroy {}`.", row.id),
+                "failed" => bail!("Sandbox failed. Run `kittengrid sandbox destroy {}` to release the name.", row.id),
                 "stopping" if !deleting => bail!("Sandbox stopped before becoming ready"),
                 _ => {}
             }

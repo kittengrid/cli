@@ -6,7 +6,10 @@ mod websocket;
 #[cfg(test)]
 mod tests;
 
-use crate::api::{Client, sandboxes::Connection};
+use crate::api::{
+    Client,
+    sandboxes::{Connection, ConnectionAuth},
+};
 use log::debug;
 use reqwest::Url;
 use ssh_key::{Algorithm, PrivateKey, PublicKey, getrandom::SysRng, rand_core::UnwrapErr};
@@ -108,7 +111,9 @@ pub(super) async fn run(
     let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
     let public_key = key.public_key().to_openssh()?;
     timings.mark("local setup and ephemeral key generation");
-    let connection = client.connection(sandbox_id, &public_key).await?;
+    let connection = client
+        .connection(sandbox_id, ConnectionAuth::PublicKey(&public_key))
+        .await?;
     let (endpoint, host_key) = validate(&connection)?;
     timings.mark("connection grant obtained and validated");
     let mut request = endpoint
@@ -141,7 +146,7 @@ pub(super) async fn run(
     Ok(ExitCode::from(status))
 }
 
-fn validate(connection: &Connection) -> Result<(Url, PublicKey), Error> {
+pub(super) fn validate(connection: &Connection) -> Result<(Url, PublicKey), Error> {
     let endpoint = Url::parse(&connection.url).map_err(|_| Error::InvalidResponse)?;
     if endpoint.scheme() != "wss"
         || !endpoint.has_host()

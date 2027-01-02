@@ -71,23 +71,26 @@ Use `kittengrid login` and unset any organization API key. Sandboxes belong to y
 
 ```sh
 kittengrid kitten list
-kittengrid sandbox create my-sandbox --kitten builder --cpu 2 --memory 2048
+kittengrid sandbox create --kitten node12345678 --cpu 2 --memory 2048
 kittengrid sandbox list
-kittengrid sandbox describe my-sandbox --json
-kittengrid sandbox ssh my-sandbox
-kittengrid sandbox exec my-sandbox -- uname -a
-kittengrid sandbox exec my-sandbox -- docker compose version
-printf 'hello\n' | kittengrid sandbox exec my-sandbox -- cat
-kittengrid sandbox destroy my-sandbox
+kittengrid sandbox describe sand12345678 --json
+kittengrid sandbox tunnel sand12345678
+kittengrid sandbox ssh sand12345678
+kittengrid sandbox exec sand12345678 -- uname -a
+kittengrid sandbox exec sand12345678 -- docker compose version
+printf 'hello\n' | kittengrid sandbox exec sand12345678 -- cat
+kittengrid sandbox destroy sand12345678
 ```
 
 - To target a project, pass `--project-id <public-id>`, `--repository git@gitlab.com:team/app.git` or `--remote origin` (local Git lookup, no fetch). The corresponding environment variables are `KITTENGRID_PROJECT_ID`, `KITTENGRID_REPOSITORY` and `KITTENGRID_GIT_REMOTE`. Use only one selector, and use the same scope for subsequent commands. For example, `kittengrid sandbox list --project-id <public-id>` lists only that project's sandboxes. Project association does **not** clone the repository.
-- `create` requires `--kitten` (exact name or public ID). There is no automatic placement or fallback. Defaults are 2 logical CPUs and 2048 MiB of memory. Use 1–255 CPUs and at least 512 MiB. Names use 1–63 lowercase letters, digits or internal hyphens and must be unique among your projectless sandboxes or across the selected project.
+- Use public IDs only. Replace `node12345678` with the ID from `kitten list` and `sand12345678` with the ID from `sandbox create` or `sandbox list`. Names are labels, never selectors.
+- `create` requires `--kitten <kitten-id>`. The server generates a name unless you supply one, e.g. `kittengrid sandbox create dev --kitten node12345678`. There is no automatic placement or fallback. Defaults are 2 logical CPUs and 2048 MiB of memory. Use 1–255 CPUs and at least 512 MiB. Names use 1–63 lowercase letters, digits or internal hyphens and must be unique among your projectless sandboxes or across the selected project.
 - `create` waits for Docker and Compose readiness. `destroy` permanently deletes the machine and its data, including Docker volumes. It also works during provisioning. Both commands wait up to five minutes by default. Use `--no-wait` to return after the server accepts the operation. Interrupting the CLI or reaching the timeout does **not** cancel the operation.
-- `list` and `describe` show the last reconciled state, not a live connectivity check. After a timeout, check the state before retrying. Destroy a `failed` machine to free its name. For `cleanup_failed`, retry `destroy`. Names are resolved once to a public ID, so waiting does not switch to a new machine with the same name.
-- `sandbox exec my-sandbox -- <program> [args...]` runs once as `root` over SSH without a PTY. It streams stdin to the command and continues reading output after local EOF. Use `</dev/null` for a command that should receive no input. Arguments are literal; use `-- sh -c '...'` for shell expressions. Stdout and stderr are separate. The CLI returns the remote exit code (255 for values above 255). If the connection drops before exit status arrives, check the sandbox before retrying: the command may have run.
-- `sandbox ssh my-sandbox` opens an interactive root shell. Run it from a terminal; use `sandbox exec` for pipes. The CLI requests a PTY with your terminal type and dimensions, forwards resizes and keyboard input (including Ctrl-C), and restores local terminal settings on exit or disconnection. Type `exit` to leave the shell without destroying the sandbox.
+- `list` and `describe` show the last reconciled state, not a live connectivity check. After a timeout, check the state before retrying. Destroy a `failed` machine to free its name. For `cleanup_failed`, retry `destroy`.
+- `sandbox exec <sandbox-id> -- <program> [args...]` runs once as `root` over SSH without a PTY. It streams stdin to the command and continues reading output after local EOF. Use `</dev/null` for a command that should receive no input. Arguments are literal; use `-- sh -c '...'` for shell expressions. Stdout and stderr are separate. The CLI returns the remote exit code (255 for values above 255). If the connection drops before exit status arrives, check the sandbox before retrying: the command may have run.
+- `sandbox ssh <sandbox-id>` opens an interactive root shell. Run it from a terminal; use `sandbox exec` for pipes. The CLI requests a PTY with your terminal type and dimensions, forwards resizes and keyboard input (including Ctrl-C), and restores local terminal settings on exit or disconnection. Type `exit` to leave the shell without destroying the sandbox.
 - Both commands use a fresh, in-memory Ed25519 key and a single-use grant over WSS. The CLI verifies the SSH host key pinned by the API before authenticating. A mismatch fails without a trust prompt. No system OpenSSH client or public SSH port is required.
+- `sandbox tunnel <sandbox-id> [--transport auto|relay] [--port PORT]` currently checks authorization only. It requests a single-use grant for your linked GitHub/GitLab SSH keys and prints the sandbox host fingerprint. Both transports select the WSS relay. The command exits without connecting to the relay or binding a port.
 - The four lifecycle commands accept `--json`. `list` prints an array; the others print one snapshot. A completed `destroy` reports `destroyed` locally; `destroy --no-wait` reports `stopping`. The server does not keep a history of removed machines.
 
 ## Configuration

@@ -6,10 +6,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 #[derive(Serialize)]
 pub struct Create {
-    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub kitten_id: String,
     pub cpu: u8,
     pub memory_mib: u32,
+}
+
+pub enum ConnectionAuth<'a> {
+    PublicKey(&'a str),
+    LinkedKeys,
 }
 
 // Not Debug or Serialize: a grant is a short-lived bearer credential.
@@ -92,6 +98,9 @@ async fn checked<T: DeserializeOwned>(response: Response, expected: StatusCode) 
         }
         (StatusCode::CONFLICT, Some("kitten_offline")) => "The selected kitten is offline.",
         (StatusCode::CONFLICT, Some("sandbox_not_ready")) => "Sandbox is not ready for SSH.",
+        (StatusCode::CONFLICT, Some("no_linked_ssh_keys")) => {
+            "No eligible SSH keys. Add an authentication key to a linked GitHub or GitLab account."
+        }
         (StatusCode::SERVICE_UNAVAILABLE, Some("connection_unavailable")) => {
             "Sandbox connection authorization is temporarily unavailable."
         }
@@ -123,13 +132,18 @@ impl Client<'_> {
         Ok(project.id)
     }
 
-    pub async fn connection(&self, sandbox_id: &str, public_key: &str) -> Result<Connection> {
+    pub async fn connection(
+        &self,
+        sandbox_id: &str,
+        auth: ConnectionAuth<'_>,
+    ) -> Result<Connection> {
         ensure!(public_id(sandbox_id), "Invalid sandbox public ID");
         let path = format!("sandboxes/{sandbox_id}/connections");
-        let request = self
-            .request(Method::POST, &path)
-            .await?
-            .json(&serde_json::json!({"public_key": public_key}));
+        let body = match auth {
+            ConnectionAuth::PublicKey(key) => serde_json::json!({"public_key": key}),
+            ConnectionAuth::LinkedKeys => serde_json::json!({"authentication": "linked_keys"}),
+        };
+        let request = self.request(Method::POST, &path).await?.json(&body);
         checked(send(request).await?, StatusCode::CREATED).await
     }
 
@@ -173,7 +187,7 @@ impl Sandboxes<'_> {
         let row: Sandbox = checked(send(builder).await?, StatusCode::ACCEPTED).await?;
         row.validate(self.project.as_deref())?;
         ensure!(
-            row.name == params.name
+            params.name.as_ref().is_none_or(|name| name == &row.name)
                 && row.kitten_id == params.kitten_id
                 && row.cpu == params.cpu
                 && row.memory_mib == params.memory_mib,
@@ -182,18 +196,20 @@ impl Sandboxes<'_> {
         Ok(row)
     }
 
-    pub async fn named(&self, name: &str) -> Result<Sandbox> {
-        self.list()
-            .await?
-            .into_iter()
-            .find(|row| row.name == name)
-            .ok_or_else(|| anyhow::anyhow!("Sandbox not found in the selected scope"))
+    async fn member(&self, method: Method, id: &str) -> Result<Response> {
+        ensure!(public_id(id), "Invalid sandbox public ID");
+        let path = format!("{}/{id}", self.path);
+        send(self.client.request(method, &path).await?).await
     }
 
-    pub async fn destroy(&self, row: &Sandbox) -> Result<Sandbox> {
-        let path = format!("{}/{}", self.path, row.id);
-        let response = send(self.client.request(Method::DELETE, &path).await?).await?;
-        let snapshot = self.snapshot(row, response, StatusCode::ACCEPTED).await?;
+    pub async fn by_id(&self, id: &str) -> Result<Sandbox> {
+        let response = self.member(Method::GET, id).await?;
+        self.snapshot(id, response, StatusCode::OK).await
+    }
+
+    pub async fn destroy(&self, id: &str) -> Result<Sandbox> {
+        let response = self.member(Method::DELETE, id).await?;
+        let snapshot = self.snapshot(id, response, StatusCode::ACCEPTED).await?;
         ensure!(
             snapshot.status == "stopping",
             "Invalid sandbox deletion response"
@@ -202,8 +218,7 @@ impl Sandboxes<'_> {
     }
 
     pub async fn get(&self, row: &Sandbox) -> Result<Option<Sandbox>> {
-        let path = format!("{}/{}", self.path, row.id);
-        let response = send(self.client.request(Method::GET, &path).await?).await?;
+        let response = self.member(Method::GET, &row.id).await?;
         // Losing project access or hitting a missing route is not deletion.
         if response.status() == StatusCode::NOT_FOUND {
             let error: ErrorBody = decode(response).await?;
@@ -213,23 +228,23 @@ impl Sandboxes<'_> {
             );
             return Ok(None);
         }
-        self.snapshot(row, response, StatusCode::OK).await.map(Some)
+        let snapshot = self.snapshot(&row.id, response, StatusCode::OK).await?;
+        ensure!(
+            snapshot.kitten_id == row.kitten_id,
+            "Mismatched sandbox kitten"
+        );
+        Ok(Some(snapshot))
     }
 
     async fn snapshot(
         &self,
-        row: &Sandbox,
+        id: &str,
         response: Response,
         expected: StatusCode,
     ) -> Result<Sandbox> {
         let snapshot: Sandbox = checked(response, expected).await?;
         snapshot.validate(self.project.as_deref())?;
-        ensure!(
-            snapshot.id == row.id
-                && snapshot.name == row.name
-                && snapshot.kitten_id == row.kitten_id,
-            "Mismatched sandbox response"
-        );
+        ensure!(snapshot.id == id, "Mismatched sandbox response");
         Ok(snapshot)
     }
 }
