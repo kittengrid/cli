@@ -1,5 +1,5 @@
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 #[derive(Debug, thiserror::Error)]
@@ -12,7 +12,7 @@ pub enum Error {
 
 pub(super) async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
-    peer: DuplexStream,
+    peer: impl AsyncRead + AsyncWrite + Unpin,
 ) -> Result<(), Error> {
     let (mut outgoing, mut incoming) = socket.split();
     let (mut reader, mut writer) = io::split(peer);
@@ -23,9 +23,10 @@ pub(super) async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
             match message.map_err(|_| Error::Socket)? {
                 Message::Binary(bytes) => {
                     if writer.write_all(&bytes).await.is_err() {
-                        // russh dropped the stream. Let upload finish sending
-                        // the buffered disconnect instead of cancelling it.
-                        return std::future::pending().await;
+                        // Let a closing SSH client finish sending its buffered
+                        // disconnect, but don't wait forever on a broken TCP peer.
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        return Err(Error::Socket);
                     }
                 }
                 Message::Ping(_) | Message::Pong(_) => continue,

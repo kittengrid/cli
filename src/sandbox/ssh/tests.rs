@@ -415,6 +415,45 @@ async fn rejects_text_without_displaying_peer_data() {
 }
 
 #[tokio::test]
+async fn tcp_bridge_preserves_binary_data_and_closes_on_relay_disconnect() {
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut local = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (peer, _) = listener.accept().await.unwrap();
+    let (mut client, mut relay) = sockets().await;
+    let data: Vec<u8> = (0..=255).cycle().take(128 * 1024 + 7).collect();
+    let ssh_side = async {
+        local.write_all(&data).await.unwrap();
+        let mut reply = Vec::new();
+        local.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, data);
+    };
+    let relay_side = async {
+        let mut bytes = Vec::new();
+        while bytes.len() < data.len() {
+            let Message::Binary(chunk) = relay.next().await.unwrap().unwrap() else {
+                panic!("expected binary")
+            };
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, data);
+        for chunk in bytes.chunks(8192) {
+            relay.send(Message::binary(chunk.to_vec())).await.unwrap();
+        }
+        relay.close(None).await.unwrap();
+    };
+    timeout(Duration::from_secs(5), async {
+        let (transport, (), ()) =
+            tokio::join!(websocket::forward(&mut client, peer), ssh_side, relay_side);
+        transport.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn adapter_preserves_fragmented_banner_and_binary_packets_under_backpressure() {
     let (mut client, mut relay) = sockets().await;
     let (mut ssh, peer) = io::duplex(32);

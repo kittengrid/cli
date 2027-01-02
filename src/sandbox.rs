@@ -79,7 +79,7 @@ enum Command {
         #[arg(value_parser = parse_id)]
         sandbox_id: String,
     },
-    /// Check SSH tunnel authorization and show the host fingerprint (no listener yet).
+    /// Forward one local SSH connection to the sandbox over WSS.
     Tunnel(tunnel::Options),
     /// Execute a command as root with stdin, stdout and stderr (no PTY).
     Exec {

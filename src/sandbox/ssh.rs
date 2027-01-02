@@ -18,9 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::time::timeout;
+use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
         self, client::IntoClientRequest, http::header::AUTHORIZATION, protocol::WebSocketConfig,
     },
@@ -85,6 +85,13 @@ enum Action<'a> {
     Exec(exec::Command<'a>),
 }
 
+pub(super) fn protect_session_logs() {
+    // Tungstenite traces serialized Authorization headers and raw SSH frames.
+    if log::max_level() == log::LevelFilter::Trace {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
+}
+
 pub(super) async fn run(
     client: &Client<'_>,
     sandbox_id: &str,
@@ -92,11 +99,7 @@ pub(super) async fn run(
     mut timings: Timings,
 ) -> Result<ExitCode, Error> {
     timings.mark("sandbox resolved");
-    // Tungstenite traces serialized Authorization headers and raw SSH frames.
-    // This command owns the process for the rest of the session.
-    if log::max_level() == log::LevelFilter::Trace {
-        log::set_max_level(log::LevelFilter::Debug);
-    }
+    protect_session_logs();
     let mut stdout = tokio::io::stdout();
     let mut stderr = tokio::io::stderr();
     let action = match argv {
@@ -114,39 +117,66 @@ pub(super) async fn run(
     let connection = client
         .connection(sandbox_id, ConnectionAuth::PublicKey(&public_key))
         .await?;
-    let (endpoint, host_key) = validate(&connection)?;
+    let grant = validate(connection)?;
     timings.mark("connection grant obtained and validated");
-    let mut request = endpoint
-        .as_str()
-        .into_client_request()
-        .map_err(|_| Error::InvalidEndpoint)?;
-    let mut bearer =
-        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", connection.grant))
-            .map_err(|_| Error::InvalidGrant)?;
-    bearer.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, bearer);
-
-    // One TLS handshake, no redirects or retries. Never display response bodies or headers.
-    let config = WebSocketConfig::default()
-        .max_frame_size(Some(64 * 1024))
-        .max_message_size(Some(64 * 1024));
-    let (socket, _) = timeout(
-        Duration::from_secs(18),
-        // Disable Nagle (TCP_NODELAY) for small SSH packets and keystrokes.
-        connect_async_with_config(request, Some(config), true),
-    )
-    .await
-    .map_err(|_| Error::HandshakeTimeout)?
-    .map_err(|error| match error {
-        tungstenite::Error::Http(response) => Error::Rejected(response.status().as_u16()),
-        _ => Error::Handshake,
-    })?;
+    let (socket, host_key) = grant.connect().await?;
     timings.mark("WSS established (including relay admission)");
     let status = handshake::run(socket, host_key, key, action, timings).await?;
     Ok(ExitCode::from(status))
 }
 
-pub(super) fn validate(connection: &Connection) -> Result<(Url, PublicKey), Error> {
+pub(super) struct Grant {
+    endpoint: Url,
+    bearer: String,
+    pub(super) host_key: PublicKey,
+    pub(super) expires_at: OffsetDateTime,
+}
+
+impl Grant {
+    async fn connect(
+        self,
+    ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, PublicKey), Error> {
+        let mut request = self
+            .endpoint
+            .as_str()
+            .into_client_request()
+            .map_err(|_| Error::InvalidEndpoint)?;
+        let mut bearer = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.bearer))
+            .map_err(|_| Error::InvalidGrant)?;
+        bearer.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, bearer);
+
+        // One TLS handshake, no redirects or retries. Never display response bodies or headers.
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(64 * 1024))
+            .max_message_size(Some(64 * 1024));
+        let (socket, _) = timeout(
+            Duration::from_secs(18),
+            // Disable Nagle (TCP_NODELAY) for small SSH packets and keystrokes.
+            connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .map_err(|_| Error::HandshakeTimeout)?
+        .map_err(|error| match error {
+            tungstenite::Error::Http(response) => Error::Rejected(response.status().as_u16()),
+            _ => Error::Handshake,
+        })?;
+        Ok((socket, self.host_key))
+    }
+
+    pub(super) async fn proxy(self, peer: TcpStream) -> anyhow::Result<()> {
+        let (mut socket, _) = self.connect().await?;
+        let result = websocket::forward(&mut socket, peer).await;
+        let _ = timeout(
+            Duration::from_secs(1),
+            futures_util::SinkExt::close(&mut socket),
+        )
+        .await;
+        Ok(result?)
+    }
+}
+
+pub(super) fn validate(connection: Connection) -> Result<Grant, Error> {
     let endpoint = Url::parse(&connection.url).map_err(|_| Error::InvalidResponse)?;
     if endpoint.scheme() != "wss"
         || !endpoint.has_host()
@@ -176,5 +206,10 @@ pub(super) fn validate(connection: &Connection) -> Result<(Url, PublicKey), Erro
     if pin.algorithm() != Algorithm::Ed25519 {
         return Err(Error::InvalidHostKey);
     }
-    Ok((endpoint, pin))
+    Ok(Grant {
+        endpoint,
+        bearer: connection.grant,
+        host_key: pin,
+        expires_at: expiry,
+    })
 }

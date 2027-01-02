@@ -107,10 +107,19 @@ async fn ssh_requests_a_grant_for_the_resolved_id_without_exposing_credentials()
 }
 
 #[tokio::test]
-async fn tunnel_checks_linked_keys_by_id_without_dialing_the_relay() {
+async fn tunnel_waits_for_one_local_client_and_checks_the_pin_on_refresh() {
     use ssh_key::{Algorithm, HashAlg, PrivateKey, getrandom::SysRng, rand_core::UnwrapErr};
+    use std::{process::Stdio, sync::atomic::AtomicUsize, time::Duration};
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
     let host = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     let fingerprint = host.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let issued = Arc::new(AtomicUsize::new(0));
+    let calls = issued.clone();
     let response = json!({
         "grant": format!("{}-secret", "g".repeat(36)),
         "url": "wss://127.0.0.1:1/ssh",
@@ -125,38 +134,106 @@ async fn tunnel_checks_linked_keys_by_id_without_dialing_the_relay() {
         .route(MEMBER, get(|| async { Json(row("ready")) }))
         .route(
             "/api/v1/sandboxes/sand12345678/connections",
-            post(
-                move |headers: HeaderMap, Json(body): Json<Value>| async move {
-                    assert_eq!(headers["authorization"], "Bearer second-secret");
-                    assert_eq!(body, json!({"authentication":"linked_keys"}));
-                    (StatusCode::CREATED, Json(response))
-                },
-            ),
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                assert_eq!(headers["authorization"], "Bearer second-secret");
+                assert_eq!(body, json!({"authentication":"linked_keys"}));
+                let mut response = response.clone();
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    1 => {
+                        response["expires_at"] = json!(
+                            (OffsetDateTime::now_utc() + time::Duration::seconds(4))
+                                .format(&Rfc3339)
+                                .unwrap()
+                        )
+                    }
+                    2 => {
+                        let changed =
+                            PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
+                        response["ssh_host_key"] =
+                            json!(changed.public_key().to_openssh().unwrap());
+                    }
+                    _ => {}
+                }
+                async move { (StatusCode::CREATED, Json(response)) }
+            }),
         );
     let h = Harness::new(app).await;
     h.login().await;
-    for args in [
-        &["sand12345678"][..],
-        &[
-            "sand12345678",
-            "--transport",
-            "relay",
-            "--port",
-            "2222",
-            "--project-id",
-            PROJECT,
-        ],
-    ] {
-        let output = run(h.cli(&["sandbox", "tunnel"]).args(args), true).await;
+    let args = ["sandbox", "tunnel", "sand12345678"];
+    for refresh in [false, true] {
+        let mut cmd = h.cli(&args);
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        if refresh {
+            cmd.args([
+                "--transport",
+                "relay",
+                "--port",
+                &port.to_string(),
+                "--project-id",
+                PROJECT,
+            ]);
+        }
+        drop(reserved);
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut output = String::new();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                assert!(!line.contains("-secret"));
+                if line.starts_with("Waiting for one connection") {
+                    break;
+                }
+                output.push_str(&line);
+                output.push('\n');
+            }
+        })
+        .await
+        .unwrap();
         assert!(output.contains("dev (sand12345678)"));
         assert!(output.contains("relay (WSS)"));
         assert!(output.contains(&fingerprint));
-        assert!(output.contains("No local listener started"));
-        assert_eq!(
-            output.contains("Requested port: 2222"),
-            args.contains(&"--port")
+        let addr = output
+            .lines()
+            .find_map(|line| line.strip_prefix("Listening: "))
+            .unwrap()
+            .parse::<std::net::SocketAddr>()
+            .unwrap();
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(addr.port(), 0);
+        if refresh {
+            assert_eq!(addr.port(), port);
+        }
+        assert!(output.contains(&format!("ssh -p {} root@127.0.0.1", addr.port())));
+        assert_eq!(issued.load(Ordering::SeqCst), if refresh { 2 } else { 1 });
+        let _peer = TcpStream::connect(addr).await.unwrap();
+        let error = super::check(
+            timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap(),
+            false,
         );
+        assert!(
+            error.contains(if refresh {
+                "host key changed"
+            } else {
+                "WSS handshake failed"
+            }),
+            "{error}"
+        );
+        assert!(TcpStream::connect(addr).await.is_err());
     }
+    assert_eq!(issued.load(Ordering::SeqCst), 3);
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let error = run(h.cli(&args).args(["--port", &port]), false).await;
+    assert!(error.contains("Cannot bind SSH tunnel"));
 }
 
 #[tokio::test]
